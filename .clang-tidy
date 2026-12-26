@@ -3,6 +3,8 @@
 # registration objects are excluded where clang-tidy provides that option.
 FormatStyle: file
 
+# Boost 1.83 Outcome intentionally ORs bitflags into a uint16_t-backed status enum class
+# inside system header boost/outcome/detail/value_storage.hpp.
 Checks: >
   -*,
   bugprone-*,
@@ -15,6 +17,7 @@ Checks: >
   -bugprone-easily-swappable-parameters,
   -bugprone-macro-parentheses,
   -bugprone-multiple-statement-macro,
+  -clang-analyzer-optin.core.EnumCastOutOfRange,
   -cppcoreguidelines-avoid-magic-numbers,
   -cppcoreguidelines-macro-usage,
   -cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,

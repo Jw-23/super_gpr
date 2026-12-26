@@ -1,4 +1,4 @@
-add_library(project_core src/optimizer.cpp)
+add_library(project_core src/optimizer.cpp src/kernel.cpp src/gpr.cpp src/bayes_opt.cpp)
 add_library(project::core ALIAS project_core)
 
 target_include_directories(
@@ -9,7 +9,6 @@ target_include_directories(
 )
 
 target_link_libraries(project_core PRIVATE project_options project_warnings)
-
 target_compile_features(project_core PUBLIC cxx_std_14)
 target_link_libraries(project_core PUBLIC Eigen3::Eigen ${PROJECT_OUTCOME_HEADERS}
                       PRIVATE LAPACKE::LAPACKE project_lbfgspp)

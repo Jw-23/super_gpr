@@ -1,11 +1,8 @@
-add_executable(additive_experiment additive_prediction.cpp)
-target_link_libraries(additive_experiment PRIVATE project_core project_options project_warnings)
-
-add_executable(additive_improvement additive_improvement.cpp)
-target_link_libraries(additive_improvement PRIVATE project_core project_options project_warnings)
-
-add_executable(sample_learning_curve sample_learning_curve.cpp)
-target_link_libraries(sample_learning_curve PRIVATE project_core project_options project_warnings)
-
 add_executable(full_gp_improvement full_gp_improvement.cpp)
 target_link_libraries(full_gp_improvement PRIVATE project_core project_options project_warnings)
+
+add_executable(bo_benchmark_suite bo_benchmark_suite.cpp)
+target_link_libraries(bo_benchmark_suite PRIVATE project_core project_options project_warnings)
+
+add_executable(bo_stdio_runner bo_stdio_runner.cpp)
+target_link_libraries(bo_stdio_runner PRIVATE project_core project_options project_warnings)

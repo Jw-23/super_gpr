@@ -7,13 +7,11 @@ super_gpr::GPRResult<void> run_example() {
     Matrix x(6, 1);
     x << 0.0, 0.8, 1.6, 2.4, 3.2, 4.0;
     const Vector y = x.col(0).array().sin();
-    BOOST_OUTCOME_TRY(auto amplitude, ConstantKernel::create({1.0, 1e-3, 1e3}));
-    BOOST_OUTCOME_TRY(auto radial, RBF::create({1.0, 0.1, 10.0}));
-    BOOST_OUTCOME_TRY(auto noise, WhiteKernel::create({1e-4, 1e-8, 0.1}));
-    auto kernel = amplitude * radial + noise;
+    BOOST_OUTCOME_TRY(auto kernel,
+                      make_rbf_kernel({1.0, 0.1, 10.0}, {1.0, 1e-3, 1e3}, {1e-4, 1e-8, 0.1}));
     GPROptions options;
     options.normalize_y = true;
-    GaussianProcessRegressor<decltype(kernel)> model(kernel, options);
+    GaussianProcessRegressor model(std::move(kernel), options);
     BOOST_OUTCOME_TRY(model.fit(x, y));
     Matrix candidates(3, 1);
     candidates << 0.4, 2.0, 3.6;

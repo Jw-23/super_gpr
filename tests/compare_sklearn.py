@@ -9,8 +9,7 @@ import sklearn
 from numpy.testing import assert_allclose
 from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import (
-    RBF, ConstantKernel, DotProduct, ExpSineSquared, Matern,
-    RationalQuadratic, WhiteKernel,
+    RBF, ConstantKernel, Matern, RationalQuadratic, WhiteKernel,
 )
 
 
@@ -35,27 +34,24 @@ def main():
     x = np.array([[0, .1], [.4, -.2], [.9, .5], [1.3, .7], [1.8, -.1], [2.4, .4]])
     query = np.array([[.2, -.1], [.8, .4], [2., .2]])
     kernels = {
-        "rbf": RBF(.7), "ard": RBF([.7, 1.3]),
-        "matern05": Matern(.7, nu=.5), "matern15": Matern(.7, nu=1.5),
-        "matern25": Matern([.7, 1.3], nu=2.5), "materninf": Matern(.7, nu=np.inf),
-        "rq": RationalQuadratic(.8, 1.4), "periodic": ExpSineSquared(.8, 1.7),
-        "dot": DotProduct(.6), "constant": ConstantKernel(1.2), "white": WhiteKernel(.2),
-        "composite": ConstantKernel(1.7, "fixed") * (RBF() + DotProduct()) * (ConstantKernel() + WhiteKernel()),
+        "rbf": RBF(.7),
+        "ard": RBF([.7, 1.3]),
+        "matern05": Matern(.7, nu=.5),
+        "matern15": Matern(.7, nu=1.5),
+        "matern25": Matern([.7, 1.3], nu=2.5),
+        "materninf": Matern(.7, nu=np.inf),
+        "rq": RationalQuadratic(.8, 1.4),
         "fixed": ConstantKernel(2., "fixed") * RBF([.7, 1.3], [[.7, .7], [1e-5, 1e5]]),
     }
     for name, kernel in kernels.items():
-        features = 1 if name == "periodic" else x.shape[1]
-        inputs = x[:, :features]
-        matrix, gradient = kernel(inputs, eval_gradient=True)
-        # Equal numeric bounds fix individual ARD axes in super_gpr.
-        # sklearn only supports fixing the entire ARD parameter group.
+        matrix, gradient = kernel(x, eval_gradient=True)
         if name == "fixed":
             gradient = gradient[:, :, 1:]
             theta = kernel.theta[1:]
         else:
             theta = kernel.theta
         compare(name + ".train", matrix)
-        compare(name + ".cross", kernel(inputs, query[:, :features]))
+        compare(name + ".cross", kernel(x, query))
         compare(name + ".theta", theta)
         compare(name + ".gradient", gradient)
 
@@ -79,8 +75,7 @@ def main():
     y = np.array([1.2, .7, -.1, -.8, -.3, .4])
     model_case("raw", kernel, x, y, query, optimizer=None, alpha=.02)
     model_case("normalized", kernel, x, y, query, optimizer=None, alpha=.02, normalize_y=True)
-    targets = np.column_stack([y, 3 * y + 7, np.full(6, 4.)])
-    model_case("multi", kernel, x, targets, query, optimizer=None,
+    model_case("noisy", kernel, x, y, query, optimizer=None,
                alpha=np.linspace(.01, .04, 6), normalize_y=True)
     inputs = np.linspace(-2, 3, 12)[:, None]
     targets = np.sin(1.5 * inputs[:, 0]) + .1 * np.cos(8 * inputs[:, 0])

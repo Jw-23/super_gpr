@@ -1,7 +1,10 @@
 #include <iomanip>
 #include <iostream>
+#include <limits>
+#include <memory>
 #include <string>
 #include <super_gpr/acquisition.hpp>
+#include <vector>
 
 namespace {
 using namespace super_gpr;
@@ -28,24 +31,24 @@ Matrix query_x() {
     x << 0.2, -0.1, 0.8, 0.4, 2.0, 0.2;
     return x;
 }
-void report_kernel(const std::string &name, const BoxedKernel &kernel, Eigen::Index dimensions) {
-    const Matrix x = training_x().leftCols(dimensions);
+void report_kernel(const std::string &name, const Kernel &kernel) {
+    const Matrix x = training_x();
     emit(name + ".train", covariance(kernel, x).value());
-    emit(name + ".cross", covariance(kernel, x, query_x().leftCols(dimensions)).value());
+    emit(name + ".cross", covariance(kernel, x, query_x()).value());
     emit(name + ".theta", kernel.theta());
     Matrix derivatives(x.rows() * x.rows(), kernel.parameter_count());
     Vector gradient(kernel.parameter_count());
     for (Eigen::Index row = 0; row < x.rows(); ++row) {
         for (Eigen::Index col = 0; col < x.rows(); ++col) {
-            kernel.gradient(x.row(row).transpose(), x.row(col).transpose(), row == col, gradient).value();
+            kernel.gradient(x.row(row).transpose(), x.row(col).transpose(), row == col, gradient);
             derivatives.row(row * x.rows() + col) = gradient.transpose();
         }
     }
     emit(name + ".gradient", derivatives);
 }
-void report_model(const std::string &name, const BoxedKernel &kernel, const Matrix &x, const Matrix &y,
+void report_model(const std::string &name, const Kernel &kernel, const Matrix &x, const Vector &y,
                   const Matrix &query, const GPROptions &options) {
-    GaussianProcessRegressor<BoxedKernel> model(kernel, options);
+    GaussianProcessRegressor model(kernel, options);
     model.fit(x, y).value();
     emit(name + ".theta", model.kernel().theta());
     emit_scalar(name + ".lml", model.log_marginal_likelihood().value());
@@ -53,59 +56,54 @@ void report_model(const std::string &name, const BoxedKernel &kernel, const Matr
     const auto result = model.predict(query, true).value();
     emit(name + ".mean", result.mean);
     emit(name + ".std", result.standard_deviation);
-    for (std::size_t output = 0; output < result.covariance.size(); ++output) {
-        emit(name + ".cov" + std::to_string(output), result.covariance[output]);
-    }
+    emit(name + ".cov0", result.covariance);
 }
 } // namespace
 
 int main() try {
     using namespace super_gpr;
     std::cout << std::setprecision(17);
-    const std::vector<std::pair<std::string, BoxedKernel>> kernels{
-        {"rbf", BoxedKernel(RBF::create(Parameter{0.7}).value())},
-        {"ard", BoxedKernel(RBF::create(std::vector<Parameter>{{0.7}, {1.3}}).value())},
-        {"matern05", BoxedKernel(Matern::create(Parameter{0.7}, 0.5).value())},
-        {"matern15", BoxedKernel(Matern::create(Parameter{0.7}, 1.5).value())},
-        {"matern25", BoxedKernel(Matern::create(std::vector<Parameter>{{0.7}, {1.3}}, 2.5).value())},
-        {"materninf", BoxedKernel(Matern::create(Parameter{0.7}, std::numeric_limits<double>::infinity()).value())},
-        {"rq", BoxedKernel(RationalQuadratic::create({0.8}, {1.4}).value())},
-        {"periodic", BoxedKernel(ExpSineSquared::create({0.8}, {1.7}).value())},
-        {"dot", BoxedKernel(DotProduct::create({0.6}).value())},
-        {"constant", BoxedKernel(ConstantKernel::create({1.2}).value())},
-        {"white", BoxedKernel(WhiteKernel::create({0.2}).value())},
-        {"composite", BoxedKernel((1.7 * (RBF{} + DotProduct{})).value() * (ConstantKernel{} + WhiteKernel{}))},
-        {"fixed", BoxedKernel(ConstantKernel::create(Parameter::fixed(2.0)).value() *
-                              RBF::create(std::vector<Parameter>{Parameter::fixed(0.7), {1.3}}).value())}};
+    std::vector<std::pair<std::string, std::unique_ptr<Kernel>>> kernels;
+    kernels.emplace_back("rbf", RBFKernel::create(Parameter{0.7}).value());
+    kernels.emplace_back("ard", RBFKernel::create(std::vector<Parameter>{{0.7}, {1.3}}).value());
+    kernels.emplace_back("matern05", MaternKernel::create(Parameter{0.7}, 0.5).value());
+    kernels.emplace_back("matern15", MaternKernel::create(Parameter{0.7}, 1.5).value());
+    kernels.emplace_back("matern25",
+                         MaternKernel::create(std::vector<Parameter>{{0.7}, {1.3}}, 2.5).value());
+    kernels.emplace_back(
+        "materninf",
+        MaternKernel::create(Parameter{0.7}, std::numeric_limits<double>::infinity()).value());
+    kernels.emplace_back("rq", RationalQuadraticKernel::create({0.8}, {1.4}).value());
+    kernels.emplace_back("fixed",
+                         make_rbf_ard_kernel(std::vector<Parameter>{Parameter::fixed_value(0.7), {1.3}},
+                                             Parameter::fixed_value(2.0), Parameter::fixed_value(0.0))
+                             .value());
     for (const auto &entry : kernels) {
-        report_kernel(entry.first, entry.second, entry.first == "periodic" ? 1 : 2);
+        report_kernel(entry.first, *entry.second);
     }
-    Matrix targets(6, 1);
+
+    Vector targets(6);
     targets << 1.2, 0.7, -0.1, -0.8, -0.3, 0.4;
-    const BoxedKernel kernel(ConstantKernel::create({1.2}).value() * RBF::create(std::vector<Parameter>{{0.7}, {1.1}}).value() +
-                             WhiteKernel::create({0.03}).value());
+    const auto kernel =
+        make_rbf_ard_kernel(std::vector<Parameter>{{0.7}, {1.1}}, {1.2}, {0.03}).value();
     GPROptions options;
     options.optimize = false;
     options.alpha = 0.02;
-    report_model("raw", kernel, training_x(), targets, query_x(), options);
+    report_model("raw", *kernel, training_x(), targets, query_x(), options);
     options.normalize_y = true;
-    report_model("normalized", kernel, training_x(), targets, query_x(), options);
-    Matrix multi(6, 3);
-    multi.col(0) = targets;
-    multi.col(1) = 3.0 * targets.array() + 7.0;
-    multi.col(2).setConstant(4.0);
+    report_model("normalized", *kernel, training_x(), targets, query_x(), options);
     options.sample_noise = Vector::LinSpaced(6, 0.01, 0.04);
-    report_model("multi", kernel, training_x(), multi, query_x(), options);
+    report_model("noisy", *kernel, training_x(), targets, query_x(), options);
+
     Matrix x(12, 1);
     x.col(0) = Vector::LinSpaced(12, -2.0, 3.0);
-    Matrix y(12, 1);
-    y.col(0) = (1.5 * x.col(0).array()).sin() + 0.1 * (8.0 * x.col(0).array()).cos();
-    const BoxedKernel optimized(ConstantKernel::create({1.3, 1e-3, 10.0}).value() * RBF::create({0.7, 0.1, 5.0}).value() +
-                                WhiteKernel::create({0.02, 1e-5, 0.5}).value());
+    const Vector y = (1.5 * x.col(0).array()).sin() + 0.1 * (8.0 * x.col(0).array()).cos();
+    const auto optimized =
+        make_rbf_kernel({0.7, 0.1, 5.0}, {1.3, 1e-3, 10.0}, {0.02, 1e-5, 0.5}).value();
     options = GPROptions{};
     options.optimizer.gradient_tolerance = 1e-8;
     options.optimizer.function_tolerance = 1e-12;
-    report_model("optimized", optimized, x, y, x, options);
+    report_model("optimized", *optimized, x, y, x, options);
     return 0;
 } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

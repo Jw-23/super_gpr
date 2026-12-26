@@ -2,10 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <super_gpr/gpr.hpp>
-#include <utility>
-#include <vector>
 
 namespace super_gpr {
 
@@ -27,29 +26,25 @@ public:
     virtual bool maximize() const { return false; }
 };
 
-class PredictedMean final : public AcquisitionFunction {
-public:
-    AcquisitionValue evaluate(double mean, double /*standard_deviation*/) const override {
-        return {mean, 1.0, 0.0};
-    }
-};
-
 class LCB final : public AcquisitionFunction {
 public:
     explicit LCB(double kappa = 2.0) : kappa_(kappa) {}
+    // GP-UCB-style exploration schedule growing with iteration and dimension.
+    // Default beta_scale=0.2 and max_kappa=3.5 follow empirical BO practice for finite budgets.
+    static LCB scheduled(double iteration, double dimensions, double delta = 0.1,
+                         double beta_scale = 0.2, double max_kappa = 3.5) {
+        const double t = std::max(1.0, iteration);
+        const double d = std::max(1.0, dimensions);
+        const double safe_delta = std::max(1e-12, std::min(0.999999, delta));
+        const double safe_scale = std::max(0.0, beta_scale);
+        const double pi = std::acos(-1.0);
+        const double beta = 2.0 * std::log(d * t * t * pi * pi / (6.0 * safe_delta));
+        const double kappa = std::sqrt(std::max(0.0, safe_scale * beta));
+        return LCB(max_kappa > 0.0 ? std::min(max_kappa, kappa) : kappa);
+    }
+    double kappa() const { return kappa_; }
     AcquisitionValue evaluate(double mean, double standard_deviation) const override {
         return {mean - kappa_ * standard_deviation, 1.0, -kappa_};
-    }
-
-private:
-    double kappa_;
-};
-
-class ConservativeUCB final : public AcquisitionFunction {
-public:
-    explicit ConservativeUCB(double kappa = 2.0) : kappa_(kappa) {}
-    AcquisitionValue evaluate(double mean, double standard_deviation) const override {
-        return {mean + kappa_ * standard_deviation, 1.0, kappa_};
     }
 
 private:
@@ -63,7 +58,94 @@ inline double normal_cdf(double z) {
     return 0.5 * std::erfc(-z / std::sqrt(2.0));
 }
 
-// Improvement is defined relative to the smallest observed target.
+namespace detail {
+
+// Computes log(2*pi) constant without relying on non-standard M_PI.
+inline double log_two_pi() { return std::log(2.0 * std::acos(-1.0)); }
+
+inline double log_normal_pdf(double z) { return -0.5 * (z * z + log_two_pi()); }
+
+// Asymptotic expansion of sqrt(pi) * x * erfcx(x) for large positive x:
+// 1 - 1/(2x^2) + 3/(4x^4) - 15/(8x^6) + 105/(16x^8) - ...
+inline double erfcx_mills_ratio(double x) {
+    const double inv_2x2 = 0.5 / (x * x);
+    double sum = 1.0;
+    double term = 1.0;
+    for (int k = 1; k <= 8; ++k) {
+        term *= -static_cast<double>(2 * k - 1) * inv_2x2;
+        sum += term;
+    }
+    return sum;
+}
+
+// Tail series for 1 - sqrt(pi) * x * erfcx(x) for large positive x:
+// 1/(2x^2) - 3/(4x^4) + 15/(8x^6) - 105/(16x^8) + ...
+inline double one_minus_erfcx_mills_ratio(double x) {
+    const double inv_2x2 = 0.5 / (x * x);
+    double term = inv_2x2;
+    double sum = term;
+    for (int k = 2; k <= 9; ++k) {
+        term *= -static_cast<double>(2 * k - 1) * inv_2x2;
+        sum += term;
+    }
+    return sum;
+}
+
+// Numerically stable log Phi(z) across the entire real line (including z << -38).
+inline double log_normal_cdf(double z) {
+    const double inv_sqrt2 = 1.0 / std::sqrt(2.0);
+    if (z >= 0.0) {
+        return std::log1p(-0.5 * std::erfc(z * inv_sqrt2));
+    }
+    if (z >= -20.0) {
+        return std::log(0.5 * std::erfc(-z * inv_sqrt2));
+    }
+    const double x = -z * inv_sqrt2;
+    return log_normal_pdf(z) - std::log(-z) + std::log(erfcx_mills_ratio(x));
+}
+
+// Computes phi(z) / Phi(z) stably across the entire real line (no 0/0 underflow).
+inline double inverse_mills_ratio(double z) {
+    if (z >= -20.0) {
+        const double cdf = normal_cdf(z);
+        if (cdf <= 0.0) {
+            return -z;
+        }
+        return normal_pdf(z) / cdf;
+    }
+    const double x = -z / std::sqrt(2.0);
+    return (-z) / erfcx_mills_ratio(x);
+}
+
+// Computes log(h(z)) = log(z * Phi(z) + phi(z)) stably without cancellation or underflow
+// (Ament et al., 2023, "Unexpected Improvements to Expected Improvement").
+inline double log_ei_kernel(double z) {
+    if (z > -1.0) {
+        const double val = z * normal_cdf(z) + normal_pdf(z);
+        return std::log(std::max(val, std::numeric_limits<double>::min()));
+    }
+    const double x = -z / std::sqrt(2.0);
+    if (x <= 12.0) {
+        const double ratio = normal_cdf(z) / normal_pdf(z);
+        const double factor = 1.0 + z * ratio;
+        if (factor > 1e-12) {
+            return log_normal_pdf(z) + std::log(factor);
+        }
+    }
+    return log_normal_pdf(z) +
+           std::log(std::max(one_minus_erfcx_mills_ratio(x), std::numeric_limits<double>::min()));
+}
+
+inline double ei_kernel(double z) {
+    if (z > -1.0) {
+        return std::max(0.0, z * normal_cdf(z) + normal_pdf(z));
+    }
+    return std::exp(log_ei_kernel(z));
+}
+
+} // namespace detail
+
+// Improvement is defined relative to the smallest observed or incumbent target.
 class ExpectedImprovement final : public AcquisitionFunction {
 public:
     explicit ExpectedImprovement(double best, double xi = 0.0) : best_(best), xi_(xi) {}
@@ -76,7 +158,38 @@ public:
         const double z = improvement / standard_deviation;
         const double cdf = normal_cdf(z);
         const double pdf = normal_pdf(z);
-        return {std::max(0.0, improvement * cdf + standard_deviation * pdf), -cdf, pdf};
+        return {standard_deviation * detail::ei_kernel(z), -cdf, pdf};
+    }
+
+private:
+    double best_;
+    double xi_;
+};
+
+// Numerically stable Log Expected Improvement (Ament et al., 2023).
+class LogExpectedImprovement final : public AcquisitionFunction {
+public:
+    explicit LogExpectedImprovement(double best, double xi = 0.0) : best_(best), xi_(xi) {}
+    bool maximize() const override { return true; }
+    AcquisitionValue evaluate(double mean, double standard_deviation) const override {
+        const double improvement = best_ - mean - xi_;
+        constexpr double sigma_floor = 1e-12;
+        if (standard_deviation <= sigma_floor) {
+            const double safe_sigma = sigma_floor;
+            const double z = improvement / safe_sigma;
+            const double log_h = detail::log_ei_kernel(z);
+            const double log_c = detail::log_normal_cdf(z);
+            const double ratio = std::exp(log_c - log_h);
+            return {std::log(safe_sigma) + log_h, -ratio / safe_sigma, 0.0};
+        }
+        const double z = improvement / standard_deviation;
+        const double log_h = detail::log_ei_kernel(z);
+        const double log_c = detail::log_normal_cdf(z);
+        const double ratio = std::exp(log_c - log_h);
+        const double value = std::log(standard_deviation) + log_h;
+        const double d_mean = -ratio / standard_deviation;
+        const double d_sigma = (1.0 - z * ratio) / standard_deviation;
+        return {value, d_mean, d_sigma};
     }
 
 private:
@@ -106,248 +219,65 @@ private:
     double xi_;
 };
 
-using EI = ExpectedImprovement;
-using PI = ProbabilityOfImprovement;
-
-// Cartesian product in feature order. The last feature varies fastest.
-class ParameterGrid {
+// Numerically stable Log Probability of Improvement.
+class LogProbabilityOfImprovement final : public AcquisitionFunction {
 public:
-    static GPRResult<ParameterGrid> create(std::vector<std::vector<double>> axes) {
-        if (axes.empty()) {
-            return boost::outcome_v2::failure(GPRError::EmptyParameterGrid);
-        }
-        Eigen::Index size = 1;
-        for (const auto &axis : axes) {
-            if (axis.empty()) {
-                return boost::outcome_v2::failure(GPRError::EmptyGridAxis);
-            }
-            if (axis.size() > static_cast<std::size_t>(std::numeric_limits<Eigen::Index>::max() / size)) {
-                return boost::outcome_v2::failure(GPRError::GridSizeOverflow);
-            }
-            for (const double value : axis) {
-                if (!std::isfinite(value)) {
-                    return boost::outcome_v2::failure(GPRError::NonFiniteCandidates);
-                }
-            }
-            size *= static_cast<Eigen::Index>(axis.size());
-        }
-        return ParameterGrid(std::move(axes), size);
-    }
-
-    Eigen::Index size() const { return size_; }
-    Eigen::Index dimensions() const { return static_cast<Eigen::Index>(axes_.size()); }
-
-    GPRResult<Vector> operator[](Eigen::Index index) const {
-        if (index < 0 || index >= size()) {
-            return boost::outcome_v2::failure(GPRError::InvalidGridIndex);
-        }
-        Vector point(dimensions());
-        for (Eigen::Index feature = point.size(); feature > 0; --feature) {
-            const auto &axis = axes_[static_cast<std::size_t>(feature - 1)];
-            const auto length = static_cast<Eigen::Index>(axis.size());
-            point[feature - 1] = axis[static_cast<std::size_t>(index % length)];
-            index /= length;
-        }
-        return point;
+    explicit LogProbabilityOfImprovement(double best, double xi = 0.0) : best_(best), xi_(xi) {}
+    bool maximize() const override { return true; }
+    AcquisitionValue evaluate(double mean, double standard_deviation) const override {
+        const double improvement = best_ - mean - xi_;
+        constexpr double sigma_floor = 1e-12;
+        const double sigma = std::max(standard_deviation, sigma_floor);
+        const double z = improvement / sigma;
+        const double value = detail::log_normal_cdf(z);
+        const double ratio = detail::inverse_mills_ratio(z);
+        const double d_mean = -ratio / sigma;
+        const double d_sigma = standard_deviation <= sigma_floor ? 0.0 : -z * ratio / sigma;
+        return {value, d_mean, d_sigma};
     }
 
 private:
-    ParameterGrid(std::vector<std::vector<double>> axes, Eigen::Index size)
-        : axes_(std::move(axes)), size_(size) {}
-
-    std::vector<std::vector<double>> axes_;
-    Eigen::Index size_;
+    double best_;
+    double xi_;
 };
 
-struct SuggestOptions {
-    std::vector<Eigen::Index> excluded_indices;
-    Eigen::Index batch_size = 256;
-};
+using EI = ExpectedImprovement;
+using LogEI = LogExpectedImprovement;
+using PI = ProbabilityOfImprovement;
+using LogPI = LogProbabilityOfImprovement;
 
-struct Suggestion {
-    Vector x;
-    double value = 0.0;
-    Eigen::Index index = -1;
-
-    explicit operator bool() const { return index >= 0; }
+struct AcquisitionOptimizeOptions {
+    bool normalize_bounds = true;
+    int raw_samples = 512;
+    int num_restarts = 16;
+    double min_distance_tol = 0.0;
+    double time_budget_ms = 0.0;
+    bool skip_failed_restarts = true;
+    std::uint64_t random_seed = 0;
+    LBFGSBOptions optimizer;
 };
 
 namespace detail {
 
-inline GPRResult<AcquisitionValue> evaluate_acquisition(const AcquisitionFunction &acquisition,
-                                                        double mean, double deviation) {
-    try {
-        return acquisition.evaluate(mean, deviation);
-    } catch (...) {
-        return boost::outcome_v2::failure(GPRError::CallbackFailed);
-    }
-}
-
-inline GPRResult<std::vector<Eigen::Index>> sorted_exclusions(const SuggestOptions &options,
-                                                            Eigen::Index candidate_count) {
-    auto excluded = options.excluded_indices;
-    std::sort(excluded.begin(), excluded.end());
-    if (!excluded.empty() && (excluded.front() < 0 || excluded.back() >= candidate_count)) {
-        return boost::outcome_v2::failure(GPRError::InvalidExcludedIndex);
-    }
-    excluded.erase(std::unique(excluded.begin(), excluded.end()), excluded.end());
-    return excluded;
-}
-
-template <class K, class CopyPoint>
-GPRResult<Suggestion> suggest_discrete(const GaussianProcessRegressor<K> &model,
-                                       const AcquisitionFunction &acquisition, Eigen::Index candidate_count,
-                                       Eigen::Index dimensions, const SuggestOptions &options,
-                                       const CopyPoint &copy_point) {
-    BOOST_OUTCOME_TRY(auto features, model.n_features_in());
-    if (dimensions != features) {
-        return boost::outcome_v2::failure(GPRError::InvalidPredictionShape);
-    }
-    BOOST_OUTCOME_TRY(auto offset, model.mean_offset());
-    if (offset.size() != 1) {
-        return boost::outcome_v2::failure(GPRError::NonScalarTarget);
-    }
-    if (options.batch_size <= 0) {
-        return boost::outcome_v2::failure(GPRError::InvalidBatchSize);
-    }
-    BOOST_OUTCOME_TRY(auto excluded, sorted_exclusions(options, candidate_count));
-    auto next_exclusion = excluded.begin();
-    Eigen::Index remaining = candidate_count - static_cast<Eigen::Index>(excluded.size());
-    if (remaining == 0) {
-        return boost::outcome_v2::failure(GPRError::NoAcquisitionCandidates);
-    }
-
-    Matrix batch(std::min(remaining, options.batch_size), dimensions);
-    std::vector<Eigen::Index> indices(static_cast<std::size_t>(batch.rows()));
-    Eigen::Index candidate = 0;
-    const bool maximize = acquisition.maximize();
-    Suggestion best;
-    while (remaining > 0) {
-        if (remaining < batch.rows()) {
-            batch.conservativeResize(remaining, Eigen::NoChange);
-        }
-        for (Eigen::Index row = 0; row < batch.rows(); ++row) {
-            while (next_exclusion != excluded.end() && *next_exclusion == candidate) {
-                ++next_exclusion;
-                ++candidate;
-            }
-            BOOST_OUTCOME_TRY(copy_point(candidate, batch.row(row)));
-            indices[static_cast<std::size_t>(row)] = candidate;
-            ++candidate;
-        }
-
-        BOOST_OUTCOME_TRY(auto prediction, model.predict(batch, false, PredictionTarget::Latent));
-        for (Eigen::Index row = 0; row < batch.rows(); ++row) {
-            BOOST_OUTCOME_TRY(auto score, evaluate_acquisition(
-                acquisition, prediction.mean(row, 0), prediction.standard_deviation(row, 0)));
-            const double value = score.value;
-            if (!std::isfinite(value)) {
-                continue;
-            }
-            if (!best || (maximize ? value > best.value : value < best.value)) {
-                best.x = batch.row(row).transpose();
-                best.value = value;
-                best.index = indices[static_cast<std::size_t>(row)];
-            }
-        }
-        remaining -= batch.rows();
-    }
-    if (!best) {
-        return boost::outcome_v2::failure(GPRError::NonFiniteAcquisition);
-    }
-    return best;
-}
+// Digit-permuted Halton sequence preventing high-dimensional corner/diagonal collapse.
+Matrix sample_scrambled_halton_points(Eigen::Index count, Eigen::Index dimensions, std::uint64_t offset,
+                                      std::uint64_t seed);
+// Stratified Latin Hypercube design in [0, 1]^d.
+Matrix sample_latin_hypercube(Eigen::Index count, Eigen::Index dimensions, std::uint64_t seed);
+Matrix map_unit_to_bounds(const Matrix &unit_points, const Bounds &bounds);
 
 } // namespace detail
 
-// The result index is the original zero-based candidate row, with ties resolved in row order.
-template <class K>
-GPRResult<Suggestion> suggest(const GaussianProcessRegressor<K> &model, const AcquisitionFunction &acquisition,
-                             const Matrix &candidates, const SuggestOptions &options = {}) {
-    if (!candidates.allFinite()) {
-        return boost::outcome_v2::failure(GPRError::NonFiniteCandidates);
-    }
-    return detail::suggest_discrete(
-        model, acquisition, candidates.rows(), candidates.cols(), options,
-        [&candidates](Eigen::Index index, auto row) -> GPRResult<void> {
-            row = candidates.row(index);
-            return boost::outcome_v2::success();
-        });
-}
-
-// The result index addresses the grid directly. The grid is generated one batch at a time.
-template <class K>
-GPRResult<Suggestion> suggest(const GaussianProcessRegressor<K> &model, const AcquisitionFunction &acquisition,
-                             const ParameterGrid &grid, const SuggestOptions &options = {}) {
-    return detail::suggest_discrete(model, acquisition, grid.size(), grid.dimensions(), options,
-        [&grid](Eigen::Index index, auto row) -> GPRResult<void> {
-            BOOST_OUTCOME_TRY(auto point, grid[index]);
-            row = point.transpose();
-            return boost::outcome_v2::success();
-        });
-}
-
-// result.value and result.gradient use the native acquisition sign, including EI/PI.
-template <class K>
-GPRResult<OptimizationResult> optimize_acquisition(const GaussianProcessRegressor<K> &model,
+// result.value and result.gradient use the native acquisition sign, including EI/LogEI/PI/LogPI.
+GPRResult<OptimizationResult> optimize_acquisition(const GaussianProcessRegressor &model,
                                                    const AcquisitionFunction &acquisition,
                                                    const Matrix &starts, const Bounds &bounds,
-                                                   const LBFGSBOptions &options) {
-    if (!starts.allFinite()) {
-        return boost::outcome_v2::failure(GPRError::NonFiniteCandidates);
-    }
-    BOOST_OUTCOME_TRY(model.validate_point_prediction(starts.cols()));
-    if (starts.rows() == 0) {
-        return boost::outcome_v2::failure(GPRError::NoAcquisitionCandidates);
-    }
-    const double sign = acquisition.maximize() ? -1.0 : 1.0;
-    GPRError callback_error = GPRError::CallbackFailed;
-    auto objective = [&](const Vector &point, Vector &gradient) -> ObjectiveResult {
-        const auto posterior = model.posterior_with_gradients(point, PredictionTarget::Latent);
-        if (!posterior) {
-            callback_error = posterior.error();
-            return boost::outcome_v2::failure(OptimizationError::CallbackFailed);
-        }
-        const auto &prediction = posterior.value();
-        const auto score = detail::evaluate_acquisition(acquisition, prediction.mean, prediction.standard_deviation);
-        if (!score) {
-            callback_error = score.error();
-            return boost::outcome_v2::failure(OptimizationError::CallbackFailed);
-        }
-        const auto &value = score.value();
-        gradient = sign * (value.mean_derivative * prediction.mean_gradient +
-                           value.deviation_derivative * prediction.standard_deviation_gradient);
-        if (!std::isfinite(value.value) || !gradient.allFinite()) {
-            gradient.setZero();
-            return std::numeric_limits<double>::infinity();
-        }
-        return sign * value.value;
-    };
-    OptimizationResult best;
-    best.value = std::numeric_limits<double>::infinity();
-    for (Eigen::Index row = 0; row < starts.rows(); ++row) {
-        auto outcome = minimize_lbfgsb(objective, starts.row(row).transpose(), bounds, options);
-        if (!outcome) {
-            switch (outcome.error()) {
-            case OptimizationError::NoFiniteObjective:
-                continue;
-            case OptimizationError::CallbackFailed:
-                return boost::outcome_v2::failure(callback_error);
-            default:
-                return boost::outcome_v2::failure(detail::optimizer_error(outcome.error()));
-            }
-        }
-        auto &result = outcome.value();
-        if (result.value < best.value) {
-            best = std::move(result);
-        }
-    }
-    if (!std::isfinite(best.value)) {
-        return boost::outcome_v2::failure(GPRError::NonFiniteAcquisition);
-    }
-    best.value *= sign;
-    best.gradient *= sign;
-    return best;
-}
+                                                   const LBFGSBOptions &options = {});
+
+// Two-stage global-to-local acquisition search: Scrambled Halton screening -> Top-K -> [0, 1]^d L-BFGS-B.
+GPRResult<OptimizationResult> optimize_acquisition(const GaussianProcessRegressor &model,
+                                                   const AcquisitionFunction &acquisition,
+                                                   const Bounds &bounds,
+                                                   const AcquisitionOptimizeOptions &options = {});
 
 } // namespace super_gpr

@@ -2,9 +2,19 @@
 
 #include <boost/outcome/std_result.hpp>
 #include <functional>
+#include <limits>
 #include <super_gpr/types.hpp>
 
 namespace super_gpr {
+
+namespace detail {
+inline bool valid_optimizer_bounds(const Bounds &bounds, Eigen::Index size) {
+    const double infinity = std::numeric_limits<double>::infinity();
+    return bounds.lower.size() == size && bounds.upper.size() == size &&
+           (bounds.lower.array() <= bounds.upper.array()).all() &&
+           (bounds.lower.array() < infinity).all() && (bounds.upper.array() > -infinity).all();
+}
+} // namespace detail
 
 struct LBFGSBOptions {
     int memory = 10;

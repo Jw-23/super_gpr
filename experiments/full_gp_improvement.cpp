@@ -13,15 +13,12 @@ using namespace super_gpr_experiments;
 struct Candidate {
     std::string name;
     bool multistart = false;
-    bool quadratic = false;
     bool warped = false;
 };
 const std::vector<Candidate> &candidates() {
-    static const std::vector<Candidate> result{{"baseline", false, false, false},
-                                               {"multistart", true, false, false},
-                                               {"quadratic", true, true, false},
-                                               {"asinh_matern", true, false, true},
-                                               {"asinh_quadratic", true, true, true}};
+    static const std::vector<Candidate> result{{"baseline", false, false},
+                                               {"multistart", true, false},
+                                               {"asinh_matern", true, true}};
     return result;
 }
 
@@ -88,11 +85,11 @@ struct Warp {
     }
     Vector mean(const Prediction &prediction) const {
         if (!enabled) {
-            return prediction.mean.col(0);
+            return prediction.mean;
         }
         // Integrate the inverse transform under the Gaussian predictive distribution.
-        return center + scale * (0.5 * prediction.standard_deviation.col(0).array().square()).exp() *
-                            prediction.mean.col(0).array().sinh();
+        return center + scale * (0.5 * prediction.standard_deviation.array().square()).exp() *
+                            prediction.mean.array().sinh();
     }
 };
 
@@ -111,9 +108,8 @@ struct Fit {
     bool best_converged = false;
 };
 
-template <class K>
-ExperimentResult<Fit> fit_kernel(const K &kernel, const Observations &training, const Matrix &query, const Warp &warp,
-               bool multistart) {
+ExperimentResult<Fit> fit_kernel(const Kernel &kernel, const Observations &training, const Matrix &query,
+                                  const Warp &warp, bool multistart) {
     GPROptions options;
     options.normalize_y = true;
     options.optimizer.max_iterations = 500;
@@ -123,15 +119,15 @@ ExperimentResult<Fit> fit_kernel(const K &kernel, const Observations &training, 
     const auto begin = std::chrono::steady_clock::now();
     const int start_count = multistart ? 3 : 1;
     for (int start = 0; start < start_count; ++start) {
-        auto initial = kernel;
-        auto theta = initial.theta();
+        std::unique_ptr<Kernel> initial = kernel.clone();
+        auto theta = initial->theta();
         if (start > 0) {
             theta[1] = std::log(static_cast<double>(start) *
                                 std::sqrt(static_cast<double>(training.x.cols()) / 3.0));
             theta[theta.size() - 1] = std::log(start == 1 ? 0.05 : 0.2);
-            BOOST_OUTCOME_TRY(initial.set_theta(theta));
+            BOOST_OUTCOME_TRY(initial->set_theta(theta));
         }
-        GaussianProcessRegressor<K> model(initial, options);
+        GaussianProcessRegressor model(std::move(initial), options);
         BOOST_OUTCOME_TRY(model.fit(training.x, target));
         const auto &optimization = model.optimization_results().front();
         result.iterations += optimization.iterations;
@@ -161,18 +157,9 @@ ExperimentResult<Fit> fit_kernel(const K &kernel, const Observations &training, 
 
 ExperimentResult<Fit> fit(const Candidate &candidate, const Observations &training, const Matrix &query) {
     const Warp warp(training.y, candidate.warped);
-    BOOST_OUTCOME_TRY(auto amplitude, ConstantKernel::create({1.0, 1e-5, 100.0}));
-    BOOST_OUTCOME_TRY(auto radial, Matern::create({1.0, 0.1, 100.0}, 2.5));
-    BOOST_OUTCOME_TRY(auto noise, WhiteKernel::create({0.001, 1e-8, 0.5}));
-    const auto stationary = amplitude * radial;
-    if (candidate.quadratic) {
-        const double dimension_scale = static_cast<double>(training.x.cols()) / 3.0;
-        BOOST_OUTCOME_TRY(auto linear, DotProduct::create(Parameter::fixed(std::sqrt(dimension_scale))));
-        BOOST_OUTCOME_TRY(auto dot, (1.0 / dimension_scale) * linear);
-        const auto kernel = stationary + amplitude * dot * dot + noise;
-        return fit_kernel(kernel, training, query, warp, candidate.multistart);
-    }
-    return fit_kernel(stationary + noise, training, query, warp, candidate.multistart);
+    BOOST_OUTCOME_TRY(auto kernel,
+                      make_matern_kernel({1.0, 0.1, 100.0}, 2.5, {1.0, 1e-5, 100.0}, {0.001, 1e-8, 0.5}));
+    return fit_kernel(*kernel, training, query, warp, candidate.multistart);
 }
 
 struct Fold {
@@ -315,5 +302,9 @@ ExperimentResult<void> run(int argc, char **argv) {
 } // namespace
 
 int main(int argc, char **argv) {
-    return super_gpr_experiments::report_experiment(run(argc, argv));
+    try {
+        return super_gpr_experiments::report_experiment(run(argc, argv));
+    } catch (...) {
+        return 1;
+    }
 }

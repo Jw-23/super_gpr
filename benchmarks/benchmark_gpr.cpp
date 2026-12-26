@@ -1,15 +1,20 @@
 #include <benchmark/benchmark.h>
+#include <cmath>
 #include <random>
-#include <super_gpr/additive.hpp>
+#include <super_gpr/gpr.hpp>
+#include <vector>
 
 namespace {
 using namespace super_gpr;
 
-Matrix samples(Eigen::Index count) {
-    Matrix x(count, 2);
+Matrix samples(Eigen::Index count, Eigen::Index dimensions = 2) {
+    Matrix x(count, dimensions);
     for (Eigen::Index row = 0; row < count; ++row) {
-        x(row, 0) = static_cast<double>(row) / static_cast<double>(count);
-        x(row, 1) = std::cos(x(row, 0));
+        const double t = static_cast<double>(row) / static_cast<double>(count);
+        x(row, 0) = t;
+        for (Eigen::Index col = 1; col < dimensions; ++col) {
+            x(row, col) = std::cos(static_cast<double>(col) * t);
+        }
     }
     return x;
 }
@@ -20,7 +25,8 @@ void fit_fixed_kernel(benchmark::State &state) {
     const Vector y = x.col(0).array().sin();
     GPROptions options;
     options.optimize = false;
-    GaussianProcessRegressor<RBF> model(RBF{}, options);
+    auto kernel = RBFKernel::create().value();
+    GaussianProcessRegressor model(std::move(kernel), options);
     for (auto iteration : state) {
         (void)iteration;
         model.fit(x, y).value();
@@ -29,29 +35,24 @@ void fit_fixed_kernel(benchmark::State &state) {
     state.SetComplexityN(count);
 }
 // Google Benchmark owns the registration.
-// NOLINTNEXTLINE(bugprone-throwing-static-initialization,cppcoreguidelines-owning-memory)
+// NOLINTNEXTLINE(bugprone-throwing-static-initialization,cppcoreguidelines-owning-memory,cppcoreguidelines-avoid-non-const-global-variables)
 BENCHMARK(fit_fixed_kernel)->RangeMultiplier(2)->Range(64, 512)->Complexity();
 
-using Composite = AddKernel<Multiple<ConstantKernel, RBF>, WhiteKernel>;
-
-template <class K> void kernel_matrix(benchmark::State &state) {
+void kernel_matrix(benchmark::State &state) {
     const auto count = static_cast<Eigen::Index>(state.range(0));
     const Matrix x = samples(count);
-    const K kernel(ConstantKernel{} * RBF{} + WhiteKernel{});
+    const auto kernel = make_rbf_kernel({}, {}, {}).value();
     for (auto iteration : state) {
         (void)iteration;
-        const Matrix result = covariance(kernel, x).value();
+        const Matrix result = covariance(*kernel, x).value();
         benchmark::DoNotOptimize(result.data());
         benchmark::ClobberMemory();
     }
     state.SetComplexityN(count);
 }
 // Google Benchmark owns the registration.
-// NOLINTNEXTLINE(bugprone-throwing-static-initialization,cppcoreguidelines-owning-memory)
-BENCHMARK_TEMPLATE(kernel_matrix, Composite)->RangeMultiplier(2)->Range(64, 512)->Complexity();
-// Google Benchmark owns the registration.
-// NOLINTNEXTLINE(bugprone-throwing-static-initialization,cppcoreguidelines-owning-memory)
-BENCHMARK_TEMPLATE(kernel_matrix, BoxedKernel)->RangeMultiplier(2)->Range(64, 512)->Complexity();
+// NOLINTNEXTLINE(bugprone-throwing-static-initialization,cppcoreguidelines-owning-memory,cppcoreguidelines-avoid-non-const-global-variables)
+BENCHMARK(kernel_matrix)->RangeMultiplier(2)->Range(64, 512)->Complexity();
 
 void likelihood_gradient(benchmark::State &state) {
     const auto count = static_cast<Eigen::Index>(state.range(0));
@@ -59,10 +60,10 @@ void likelihood_gradient(benchmark::State &state) {
     const Vector y = x.col(0).array().sin();
     GPROptions options;
     options.optimize = false;
-    auto kernel = ConstantKernel{} * RBF{} + WhiteKernel::create({0.01}).value();
-    GaussianProcessRegressor<decltype(kernel)> model(kernel, options);
+    auto kernel = make_rbf_kernel({}, {}, {0.01}).value();
+    GaussianProcessRegressor model(std::move(kernel), options);
     model.fit(x, y).value();
-    const Vector theta = kernel.theta();
+    const Vector theta = model.kernel().theta();
     for (auto iteration : state) {
         (void)iteration;
         auto result = model.log_marginal_likelihood(theta).value();
@@ -72,37 +73,26 @@ void likelihood_gradient(benchmark::State &state) {
     state.SetComplexityN(count);
 }
 // Google Benchmark owns the registration.
-// NOLINTNEXTLINE(bugprone-throwing-static-initialization,cppcoreguidelines-owning-memory)
+// NOLINTNEXTLINE(bugprone-throwing-static-initialization,cppcoreguidelines-owning-memory,cppcoreguidelines-avoid-non-const-global-variables)
 BENCHMARK(likelihood_gradient)->RangeMultiplier(2)->Range(64, 512)->Complexity();
 
-template <bool Strided> void shared_additive_likelihood_gradient(benchmark::State &state) {
-    constexpr Eigen::Index groups_count = 20;
-    constexpr Eigen::Index group_size = 4;
+void ard_matern25_likelihood_gradient(benchmark::State &state) {
+    constexpr Eigen::Index dimensions = 32;
     const auto count = static_cast<Eigen::Index>(state.range(0));
-    std::vector<FeatureGroup> groups;
-    for (Eigen::Index group = 0; group < groups_count; ++group) {
-        FeatureGroup features;
-        for (Eigen::Index axis = 0; axis < group_size; ++axis) {
-            features.push_back(Strided ? axis * groups_count + group : group * group_size + axis);
-        }
-        groups.push_back(std::move(features));
-    }
-    Matrix x(count, group_size * groups_count);
     std::mt19937 random(5003);
     std::uniform_real_distribution<double> uniform(-1.0, 1.0);
+    Matrix x(count, dimensions);
     for (Eigen::Index row = 0; row < count; ++row) {
-        for (const auto &group : groups) {
-            for (const auto col : group) {
-                x(row, col) = uniform(random);
-            }
+        for (Eigen::Index col = 0; col < dimensions; ++col) {
+            x(row, col) = uniform(random);
         }
     }
     const Vector y = x.col(0).array().sin();
-    const auto component = ConstantKernel::create(Parameter{0.05}).value() *
-                           RBF::create(std::vector<Parameter>(group_size, Parameter{0.7})).value();
     GPROptions options;
     options.optimize = false;
-    auto model = make_additive_gp(make_shared_additive_kernel(groups, component).value(), {0.001, 1e-8, 0.5}, options).value();
+    const std::vector<Parameter> scales(static_cast<std::size_t>(dimensions), Parameter{0.8});
+    auto kernel = make_matern_ard_kernel(scales, 2.5, {0.5}, {0.001, 1e-8, 0.5}).value();
+    GaussianProcessRegressor model(std::move(kernel), options);
     model.fit(x, y).value();
     const Vector theta = model.kernel().theta();
     for (auto iteration : state) {
@@ -112,8 +102,37 @@ template <bool Strided> void shared_additive_likelihood_gradient(benchmark::Stat
         benchmark::DoNotOptimize(result.gradient.data());
     }
 }
-// NOLINTNEXTLINE(bugprone-throwing-static-initialization,cppcoreguidelines-owning-memory)
-BENCHMARK_TEMPLATE(shared_additive_likelihood_gradient, false)->Arg(512)->Arg(1024);
-// NOLINTNEXTLINE(bugprone-throwing-static-initialization,cppcoreguidelines-owning-memory)
-BENCHMARK_TEMPLATE(shared_additive_likelihood_gradient, true)->Arg(512)->Arg(1024);
+// Google Benchmark owns the registration.
+// NOLINTNEXTLINE(bugprone-throwing-static-initialization,cppcoreguidelines-owning-memory,cppcoreguidelines-avoid-non-const-global-variables)
+BENCHMARK(ard_matern25_likelihood_gradient)->Arg(256)->Arg(512);
+
+void exact_tune_fit(benchmark::State &state) {
+    constexpr Eigen::Index dimensions = 10;
+    const auto count = static_cast<Eigen::Index>(state.range(0));
+    std::mt19937_64 random(2026);
+    std::normal_distribution<double> normal(0.0, 1.0);
+    Matrix x(count, dimensions);
+    Vector y(count);
+    for (Eigen::Index row = 0; row < count; ++row) {
+        for (Eigen::Index col = 0; col < dimensions; ++col) {
+            x(row, col) = normal(random);
+        }
+        y[row] = x.row(row).array().sin().sum() + 0.1 * normal(random);
+    }
+    const std::vector<Parameter> scales(static_cast<std::size_t>(dimensions), Parameter{1.0});
+    GPROptions options;
+    options.normalize_y = true;
+    options.standardize_x = true;
+    for (auto iteration : state) {
+        (void)iteration;
+        auto kernel = make_rbf_ard_kernel(scales, {1.0}, {0.1}).value();
+        GaussianProcessRegressor model(std::move(kernel), options);
+        model.fit(x, y).value();
+        benchmark::DoNotOptimize(model.log_marginal_likelihood().value());
+    }
+}
+// Google Benchmark owns the registration.
+// NOLINTNEXTLINE(bugprone-throwing-static-initialization,cppcoreguidelines-owning-memory,cppcoreguidelines-avoid-non-const-global-variables)
+BENCHMARK(exact_tune_fit)->Arg(500)->Arg(1000)->Arg(2000)->Unit(benchmark::kMillisecond);
+
 } // namespace
