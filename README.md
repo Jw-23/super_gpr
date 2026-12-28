@@ -40,7 +40,11 @@ Matrix x(5, 1); // Rows are samples, columns are features.
 x << -2.0, -1.0, 0.0, 1.0, 2.0;
 Vector y = (x.col(0).array() - 0.3).square();
 
-auto kernel = make_rbf_kernel({0.8, 0.1, 10.0}, {1.0, 1e-3, 1e3}, {0.01, 1e-6, 1.0}).value();
+auto kernel = make_rbf_kernel(RBFOptions{}
+                                  .length_scale(Parameter::range(0.8, 0.1, 10.0))
+                                  .amplitude(Parameter::range(1.0, 1e-3, 1e3))
+                                  .noise(Parameter::range(0.01, 1e-6, 1.0)))
+                  .value();
 GPROptions options;
 options.normalize_y = true;
 options.optimizer_restarts = 2;
@@ -57,14 +61,21 @@ auto next = optimize_acquisition(gp, LogEI(y.minCoeff()), bounds).value();
 
 | Kernel / 工厂 | 说明 |
 | --- | --- |
-| `RBFKernel` / `make_rbf_kernel` / `make_rbf_ard_kernel` | 平稳、无限可微，支持各向同性与 ARD |
-| `MaternKernel` / `make_matern_kernel` / `make_matern_ard_kernel` | 支持 `nu = 0.5, 1.5, 2.5, infinity`（默认 `2.5`），支持 ARD |
-| `RationalQuadraticKernel` / `make_rq_kernel` | 多尺度 RBF 混合 |
+| `RBFKernel` / `make_rbf_kernel(RBFOptions)` | 平稳、无限可微，支持各向同性（`.length_scale`）与 ARD（`.length_scales`） |
+| `MaternKernel` / `make_matern_kernel(MaternOptions)` | 支持 `.nu(0.5 / 1.5 / 2.5 / infinity)`（默认 `2.5`），支持 ARD |
+| `RationalQuadraticKernel` / `make_rq_kernel(RQOptions)` | 多尺度 RBF 混合（`.length_scale`、`.alpha`） |
 | `StandardKernel` | 零临时缓冲复合核：`amplitude * base(x, y) + noise` |
+| `ScaledKernel` | 正标量数乘核：`scale * base(x, y)`（无额外超参） |
+| `SumKernel` / `operator+` | 核加法：`left + right`（零临时缓冲，保半正定） |
+| `DifferenceKernel` / `operator-` | 核减法：`left - right`（零临时缓冲；**不保证半正定**，非正定时 `fit()`/`predict()` 返回错误） |
+| `ProductKernel` / `operator*` | 核乘法（Hadamard 积）：`left * right`（保半正定） |
 
-`Parameter{value, lower, upper}` 使用原始物理量，默认 `{1.0, 1e-5, 1e5}`；固定参数使用 `Parameter::fixed_value(v)`。
+推荐使用链式 `RBFOptions` / `MaternOptions` / `RQOptions`（支持 `.amplitude(...)`、`.noise(...)`、`.no_noise()`，C++14 原生零警告），旧的位置参数重载与 `make_*_ard_kernel` 仍保持兼容。
+`Parameter::range(value, lower, upper)` 使用原始物理量，默认 `{1.0, 1e-5, 1e5}`；固定参数使用 `Parameter::fixed_value(v)`。
 `theta()`、`bounds()`、`set_theta()` 和 `gradient()` 使用对数超参数坐标；
-`StandardKernel::theta()` 顺序为 `[log_amplitude (若自由), ...base_theta, log_noise (若自由)]`。
+`StandardKernel::theta()` 顺序为 `[log_amplitude (若自由), ...base_theta, log_noise (若自由)]`；
+二元复合核（`SumKernel` / `DifferenceKernel` / `ProductKernel`）顺序为 `[...left_theta, ...right_theta]`。
+运算符 `*k1 + *k2`、`*k1 - *k2`、`*k1 * *k2`、`scale * *k`（`scale > 0`）会克隆操作数并返回 `GPRResult<std::unique_ptr<Kernel>>`。
 可继承 `Kernel` 虚基类扩展自定义核函数。
 
 ## GPR 选项（`GPROptions`）

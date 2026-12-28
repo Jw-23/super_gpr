@@ -906,4 +906,175 @@ TEST(GPR, BudgetedExactTuningFitsLargeDatasetAccurately) {
     EXPECT_GT(r2, 0.95);
 }
 
+void check_pointwise_derivatives(const Kernel &kernel) {
+    const Vector px = (Vector(2) << 0.3, -0.4).finished();
+    const Vector py = (Vector(2) << 1.2, 0.6).finished();
+    constexpr double step = 1e-6;
+    const Vector theta = kernel.theta();
+    Vector grad(theta.size());
+    for (bool same : {false, true}) {
+        kernel.gradient(px, py, same, grad);
+        auto copy = kernel.clone();
+        for (Eigen::Index i = 0; i < theta.size(); ++i) {
+            Vector shifted = theta;
+            shifted[i] += step;
+            copy->set_theta(shifted).value();
+            const double hi = copy->value(px, py, same);
+            shifted[i] -= 2.0 * step;
+            copy->set_theta(shifted).value();
+            const double lo = copy->value(px, py, same);
+            EXPECT_NEAR(grad[i], (hi - lo) / (2.0 * step), 1e-7);
+        }
+    }
+    Vector x_mut = px;
+    Vector in_grad(2);
+    Vector diag_grad(2);
+    kernel.input_gradient(x_mut, py, in_grad);
+    kernel.diagonal_gradient(x_mut, diag_grad);
+    for (Eigen::Index axis = 0; axis < 2; ++axis) {
+        x_mut[axis] += step;
+        const double hi = kernel.value(x_mut, py, false);
+        const double d_hi = kernel.value(x_mut, x_mut, true);
+        x_mut[axis] -= 2.0 * step;
+        const double lo = kernel.value(x_mut, py, false);
+        const double d_lo = kernel.value(x_mut, x_mut, true);
+        x_mut[axis] += step;
+        EXPECT_NEAR(in_grad[axis], (hi - lo) / (2.0 * step), 1e-7);
+        EXPECT_NEAR(diag_grad[axis], (d_hi - d_lo) / (2.0 * step), 1e-7);
+    }
+}
+
+void check_batch_ops(const Kernel &kernel, const Matrix &x) {
+    const Eigen::Index n = x.rows();
+    const Eigen::Index p = kernel.parameter_count();
+    Eigen::MatrixXd contraction = Eigen::MatrixXd::Zero(n, n);
+    for (Eigen::Index r = 0; r < n; ++r) {
+        for (Eigen::Index c = 0; c <= r; ++c) {
+            contraction(r, c) = std::sin(static_cast<double>(r + 2 * c + 1)) * 0.4;
+        }
+    }
+    Eigen::MatrixXd lower = Eigen::MatrixXd::Zero(n, n);
+    kernel.add_symmetric_covariance(x, true, 1.0, lower);
+    Vector batch_grad = Vector::Zero(p);
+    kernel.contract(x, contraction, 1.0, batch_grad);
+    const double inner = kernel.symmetric_inner_product(x, contraction, 1.0);
+    double expected_inner = 0.0;
+    Vector expected_grad = Vector::Zero(p);
+    Vector pair_grad(p);
+    for (Eigen::Index r = 0; r < n; ++r) {
+        for (Eigen::Index c = 0; c <= r; ++c) {
+            const bool same = (r == c);
+            const double k = kernel.value(x.row(r).transpose(), x.row(c).transpose(), same);
+            EXPECT_NEAR(lower(r, c), k, 1e-12);
+            const double weight = (same ? 1.0 : 2.0) * contraction(r, c);
+            expected_inner += 0.5 * weight * k;
+            kernel.gradient(x.row(r).transpose(), x.row(c).transpose(), same, pair_grad);
+            expected_grad.noalias() += 0.5 * weight * pair_grad;
+        }
+    }
+    EXPECT_NEAR(inner, expected_inner, 1e-12);
+    EXPECT_TRUE(batch_grad.isApprox(expected_grad, 1e-10));
+}
+
+void check_gpr_gradients(const Kernel &kernel, const Matrix &x, const Vector &y) {
+    constexpr double step = 1e-6;
+    const Vector theta = kernel.theta();
+    GPROptions opts;
+    opts.optimize = false;
+    opts.alpha = 1e-4;
+    GaussianProcessRegressor gp(kernel, opts);
+    ASSERT_TRUE(gp.fit(x, y));
+    const auto lml = gp.log_marginal_likelihood(theta).value();
+    for (Eigen::Index i = 0; i < theta.size(); ++i) {
+        Vector shifted = theta;
+        shifted[i] += step;
+        const double hi = gp.log_marginal_likelihood(shifted).value().value;
+        shifted[i] -= 2.0 * step;
+        const double lo = gp.log_marginal_likelihood(shifted).value().value;
+        EXPECT_NEAR(lml.gradient[i], (hi - lo) / (2.0 * step), 1e-5);
+    }
+    Vector q = (Vector(2) << 0.7, 0.2).finished();
+    const auto post = gp.predict_with_gradients(q).value();
+    for (Eigen::Index axis = 0; axis < 2; ++axis) {
+        q[axis] += step;
+        const auto hi = gp.predict_with_gradients(q).value();
+        q[axis] -= 2.0 * step;
+        const auto lo = gp.predict_with_gradients(q).value();
+        q[axis] += step;
+        EXPECT_NEAR(post.mean_gradient[axis], (hi.mean - lo.mean) / (2.0 * step), 1e-5);
+        EXPECT_NEAR(post.standard_deviation_gradient[axis],
+                    (hi.standard_deviation - lo.standard_deviation) / (2.0 * step), 1e-5);
+    }
+}
+
+TEST(KernelArithmetic, OperatorsAndNestedDerivativesMatchFiniteDifferences) {
+    const auto rbf = make_rbf_kernel(RBFOptions{}
+                                         .length_scales(std::vector<Parameter>{{0.7}, {1.2}})
+                                         .amplitude({1.3})
+                                         .noise({0.03}))
+                         .value();
+    const auto matern =
+        make_matern_kernel(MaternOptions{}.length_scale({0.8}).nu(1.5).amplitude({0.9}).noise({0.02}))
+            .value();
+    const auto rq =
+        make_rq_kernel(RQOptions{}.length_scale({0.9}).alpha({1.5}).amplitude({0.7}).no_noise()).value();
+    const auto small_rbf =
+        make_rbf_kernel(
+            RBFOptions{}.length_scale(Parameter::range(1.4, 0.1, 10.0)).amplitude({0.25}).no_noise())
+            .value();
+
+    const auto sum = (*rbf + *matern).value();
+    const auto diff = (*(2.0 * *rbf).value() - *small_rbf).value();
+    const auto prod = (*rbf * *rq).value();
+    const auto scaled_r = (*matern * 1.7).value();
+    const auto nested = (*(*sum * *rq).value() - *(0.3 * *small_rbf).value()).value();
+
+    const Matrix x = training_x();
+    const Vector y = training_y();
+    for (const Kernel *kernel : {sum.get(), diff.get(), prod.get(), scaled_r.get(), nested.get()}) {
+        check_pointwise_derivatives(*kernel);
+        check_batch_ops(*kernel, x);
+        check_gpr_gradients(*kernel, x, y);
+    }
+}
+
+TEST(KernelArithmetic, ValidationCloneIndependenceAndNonPSDDifference) {
+    EXPECT_EQ(ScaledKernel::create(nullptr, 2.0).error(), GPRError::InvalidKernelParameters);
+    EXPECT_EQ(ScaledKernel::create(RBFKernel::create().value(), 0.0).error(),
+              GPRError::InvalidKernelParameters);
+    EXPECT_EQ(ScaledKernel::create(RBFKernel::create().value(), -1.0).error(),
+              GPRError::InvalidKernelParameters);
+    EXPECT_EQ(SumKernel::create(nullptr, RBFKernel::create().value()).error(),
+              GPRError::InvalidKernelParameters);
+    EXPECT_EQ(DifferenceKernel::create(RBFKernel::create().value(), nullptr).error(),
+              GPRError::InvalidKernelParameters);
+    EXPECT_EQ(ProductKernel::create(nullptr, nullptr).error(), GPRError::InvalidKernelParameters);
+
+    const auto a = make_rbf_kernel({0.8}, {1.0}, Parameter::fixed_value(0.0)).value();
+    const auto b = make_rbf_kernel({0.5}, {2.0}, Parameter::fixed_value(0.0)).value();
+    EXPECT_FALSE((*a * -2.0));
+
+    // Clone independence on composite kernels.
+    const auto combo = (*a + *b).value();
+    const auto copy = combo->clone();
+    Vector shifted = copy->theta();
+    shifted[0] += 0.5;
+    copy->set_theta(shifted).value();
+    EXPECT_FALSE(combo->theta().isApprox(copy->theta()));
+
+    // Subtracting a larger kernel produces a non-PSD matrix and fails cleanly in fit().
+    const auto bad_diff = (*a - *b).value();
+    GPROptions strict;
+    strict.optimize = false;
+    strict.alpha = 0.0;
+    GaussianProcessRegressor bad_gp(*bad_diff, strict);
+    EXPECT_EQ(bad_gp.fit(training_x(), training_y()).error(), GPRError::NonPositiveDefiniteCovariance);
+
+    // Subtracting a strictly smaller scaled copy of the same kernel remains PSD and fits cleanly.
+    const auto psd_diff = (*(2.0 * *a).value() - *(0.5 * *a).value()).value();
+    GaussianProcessRegressor ok_gp(*psd_diff, strict);
+    ASSERT_TRUE(ok_gp.fit(training_x(), training_y()));
+    EXPECT_TRUE(ok_gp.predict(training_x()).value().mean.allFinite());
+}
+
 } // namespace

@@ -554,12 +554,19 @@ GPRResult<std::unique_ptr<Kernel>> BayesianOptimizer::make_kernel(AutoKernelKind
     const double init_ls = std::max(1.0, sqrt_d);
     const double upper_ls = std::max(20.0, 10.0 * sqrt_d);
     if (kind == AutoKernelKind::RationalQuadratic) {
-        BOOST_OUTCOME_TRY(auto k, make_rq_kernel({init_ls, 0.01, upper_ls}, {1.0, 0.05, 50.0},
-                                                 {1.0, 1e-3, 1e3}, {0.01, 1e-6, 1.0}));
+        BOOST_OUTCOME_TRY(auto k, make_rq_kernel(RQOptions{}
+                                                     .length_scale(Parameter::range(init_ls, 0.01, upper_ls))
+                                                     .alpha(Parameter::range(1.0, 0.05, 50.0))
+                                                     .amplitude(Parameter::range(1.0, 1e-3, 1e3))
+                                                     .noise(Parameter::range(0.01, 1e-6, 1.0))));
         return std::unique_ptr<Kernel>(std::move(k));
     }
-    const std::vector<Parameter> scales(dims, Parameter{init_ls, 0.01, upper_ls});
-    BOOST_OUTCOME_TRY(auto k, make_matern_ard_kernel(scales, 2.5, {1.0, 1e-3, 1e3}, {0.01, 1e-6, 1.0}));
+    const std::vector<Parameter> scales(dims, Parameter::range(init_ls, 0.01, upper_ls));
+    BOOST_OUTCOME_TRY(auto k, make_matern_kernel(MaternOptions{}
+                                                     .length_scales(scales)
+                                                     .nu(2.5)
+                                                     .amplitude(Parameter::range(1.0, 1e-3, 1e3))
+                                                     .noise(Parameter::range(0.01, 1e-6, 1.0))));
     return std::unique_ptr<Kernel>(std::move(k));
 }
 
