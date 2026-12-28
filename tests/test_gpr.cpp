@@ -300,7 +300,10 @@ TEST(GPR, TargetNormalizationNoiseAndCovarianceConsistency) {
 
 TEST(GPR, PriorConstantTargetsAndNumericalFailures) {
     GaussianProcessRegressor prior(RBFKernel::create().value());
-    const auto prediction = prior.predict(training_x(), true).value();
+    EXPECT_FALSE(prior.is_fitted());
+    EXPECT_EQ(prior.predict(training_x()).error(), GPRError::NotFitted);
+    const auto prediction = prior.predict_prior(training_x(), PredictionTarget::Latent, Covariance::Full).value();
+    EXPECT_EQ(prediction.covariance.rows(), training_x().rows());
     EXPECT_TRUE(prediction.mean.isZero());
     EXPECT_TRUE(prediction.standard_deviation.isOnes());
     GPROptions options;
@@ -464,41 +467,6 @@ public:
     void gradient(Point /*x*/, Point /*y*/, bool /*same*/, Gradient /*out*/) const override {}
     void input_gradient(Point /*x*/, Point /*y*/, Gradient out) const override { out.setZero(); }
     void diagonal_gradient(Point /*x*/, Gradient out) const override { out.setZero(); }
-    void add_symmetric_covariance(const MatrixView &x, bool same_diagonal, double scale,
-                                  Eigen::MatrixXd &lower) const override {
-        for (Eigen::Index r = 0; r < x.rows(); ++r) {
-            for (Eigen::Index c = 0; c <= r; ++c) {
-                lower(r, c) += scale * (r == c && same_diagonal ? 1.0 : cross_);
-            }
-        }
-    }
-    void add_cross_covariance(const MatrixView &x, const MatrixView &y, double scale,
-                              Matrix &out) const override {
-        for (Eigen::Index r = 0; r < x.rows(); ++r) {
-            for (Eigen::Index c = 0; c < y.rows(); ++c) {
-                out(r, c) += scale * cross_;
-            }
-        }
-    }
-    void add_diagonal(const MatrixView &x, bool same, double scale, Vector &out) const override {
-        out.head(x.rows()).array() += scale * (same ? 1.0 : cross_);
-    }
-    void contract(const MatrixView & /*x*/, const Eigen::MatrixXd & /*contraction*/, double /*scale*/,
-                  Gradient /*out*/) const override {}
-    double symmetric_inner_product(const MatrixView &x, const Eigen::MatrixXd &contraction,
-                                   double scale) const override {
-        double sum = 0.0;
-        for (Eigen::Index c = 0; c < x.rows(); ++c) {
-            sum += contraction(c, c);
-            for (Eigen::Index r = c + 1; r < x.rows(); ++r) {
-                sum += 2.0 * cross_ * contraction(r, c);
-            }
-        }
-        return 0.5 * scale * sum;
-    }
-    void contract_spatial_gradients(Point /*point*/, const MatrixView & /*train_x*/, Point /*mean_weights*/,
-                                    Point /*std_weights*/, bool /*same*/, Gradient /*mean_grad*/,
-                                    Gradient /*std_grad*/, Gradient /*diag_grad*/) const override {}
 
 private:
     double cross_;
@@ -1075,6 +1043,131 @@ TEST(KernelArithmetic, ValidationCloneIndependenceAndNonPSDDifference) {
     GaussianProcessRegressor ok_gp(*psd_diff, strict);
     ASSERT_TRUE(ok_gp.fit(training_x(), training_y()));
     EXPECT_TRUE(ok_gp.predict(training_x()).value().mean.allFinite());
+}
+
+TEST(GPR, RejectsNullKernelAndMissingAppendVariance) {
+    std::unique_ptr<Kernel> empty;
+    EXPECT_THROW({ GaussianProcessRegressor model(std::move(empty)); }, std::invalid_argument);
+    GPROptions options;
+    options.optimize = false;
+    options.sample_noise = Vector::Constant(6, 0.02);
+    GaussianProcessRegressor model(RBFKernel::create().value(), options);
+    ASSERT_TRUE(model.fit(training_x(), training_y()));
+    const auto before = model.predict(training_x()).value();
+    EXPECT_EQ(model.append_observation(Vector::Zero(2), 0.5).error(), GPRError::InvalidSampleNoiseSize);
+    EXPECT_TRUE(model.predict(training_x()).value().mean.isApprox(before.mean));
+}
+
+TEST(GPR, RegularizedMaternPredictsHeldOutHighDimensionalData) {
+    EXPECT_EQ(fit_gpr(Matrix{}, Vector{}).error(), GPRError::InvalidTrainingShape);
+    for (const Eigen::Index d : {50, 60, 70}) {
+        SCOPED_TRACE(d);
+        std::mt19937 rng(5003);
+        std::uniform_real_distribution<double> uniform(-1.0, 1.0);
+        Matrix x(160, d);
+        for (Eigen::Index i = 0; i < x.size(); ++i) {
+            x.data()[i] = uniform(rng);
+        }
+        const Vector y = (x.rowwise().sum().array() / std::sqrt(static_cast<double>(d))).sin();
+        auto model = fit_gpr(x.topRows(96), y.head(96)).value();
+        ASSERT_TRUE(model.is_fitted());
+        EXPECT_EQ(model.kernel().parameter_count(), d + 2);
+        const auto pred = model.predict(x.bottomRows(64), PredictionTarget::Latent).value();
+        EXPECT_TRUE(pred.standard_deviation.allFinite());
+        EXPECT_TRUE((pred.standard_deviation.array() >= 0.0).all());
+        EXPECT_EQ(pred.covariance.size(), 0);
+        const double baseline = (y.tail(64).array() - y.head(96).mean()).square().sum();
+        EXPECT_LT((pred.mean - y.tail(64)).squaredNorm(), 0.8 * baseline);
+    }
+}
+
+TEST(GPR, MixedFixedAndFreeScalesMatchFiniteDifferences) {
+    constexpr Eigen::Index d = 61;
+    std::vector<Parameter> scales(d, Parameter{7.0});
+    scales[0] = Parameter::fixed_value(5.0);
+    scales[30] = Parameter::fixed_value(6.0);
+    GPROptions options;
+    options.optimize = false;
+    GaussianProcessRegressor model(MaternKernel::create(scales).value(), options);
+    Matrix x(6, d);
+    for (Eigen::Index i = 0; i < x.size(); ++i) {
+        x.data()[i] = std::sin(static_cast<double>(i));
+    }
+    ASSERT_TRUE(model.fit(x, training_y()));
+    Vector theta = model.kernel().theta();
+    const auto grad = model.log_marginal_likelihood(theta).value().gradient;
+    for (const Eigen::Index k : {0, 29, 58}) {
+        Vector step = Vector::Zero(theta.size());
+        step[k] = 1e-5;
+        const double plus = model.log_marginal_likelihood(theta + step).value().value;
+        const double minus = model.log_marginal_likelihood(theta - step).value().value;
+        EXPECT_NEAR(grad[k], (plus - minus) / 2e-5, 1e-6);
+    }
+}
+
+TEST(KernelSpec, ValueCompositionAndCheckedFailures) {
+    const auto spec = 2.0 * RBFOptions{}.no_noise() + MaternOptions{}.nu(1.5);
+    auto first = spec.build().value();
+    const auto second = spec.build().value();
+    const auto initial = first->theta();
+    ASSERT_TRUE(first->set_theta(initial.array() + 0.1));
+    EXPECT_TRUE(second->theta().isApprox(initial));
+    GPROptions opts;
+    opts.optimize = false;
+    auto gp = fit_gpr(training_x(), training_y(), spec, opts).value();
+    EXPECT_TRUE(gp.kernel().theta().isApprox(initial));
+    EXPECT_TRUE(gp.predict(training_x()).value().mean.allFinite());
+    const auto invalid = RQOptions{} * MaternOptions{}.nu(0.3);
+    EXPECT_EQ(fit_gpr(training_x(), training_y(), invalid).error(), GPRError::InvalidMaternNu);
+    EXPECT_EQ((-1.0 * RBFOptions{}).build().error(), GPRError::InvalidKernelParameters);
+    EXPECT_NE(std::string(error_message(GPRError::NotFitted)).find("Fit"), std::string::npos);
+}
+
+TEST(KernelParameters, ReciprocalChecksOnlyApplyToLengthScales) {
+    const auto tiny = Parameter::fixed_value(1e-310);
+    ASSERT_TRUE(make_rbf_kernel(RBFOptions{}.noise(tiny)));
+    EXPECT_FALSE(RBFKernel::create(tiny));
+    auto kernel = make_rbf_kernel(RBFOptions{}.length_scales({Parameter{}, Parameter{}})).value();
+    Vector theta = kernel->theta();
+    theta[theta.size() - 1] = std::log(1e-310);
+    ASSERT_TRUE(kernel->set_theta(theta));
+    const Vector before = kernel->theta();
+    theta[0] = 0.5;
+    theta[1] = 0.1;
+    theta[2] = std::log(1e-310);
+    EXPECT_EQ(kernel->set_theta(theta).error(), GPRError::InvalidTheta);
+    EXPECT_TRUE(kernel->theta().isApprox(before));
+    auto combined = (RBFOptions{} + MaternOptions{}).build().value();
+    const Vector original = combined->theta();
+    Vector bad = original.array() + 0.2;
+    bad[bad.size() - 1] = 1000.0;
+    EXPECT_EQ(combined->set_theta(bad).error(), GPRError::InvalidTheta);
+    EXPECT_TRUE(combined->theta().isApprox(original));
+}
+
+TEST(BatchKernel, ScalarFallbacksAndFusedContraction) {
+    ConstantCrossKernel custom(0.5);
+    check_batch_ops(custom, training_x());
+    const auto kernel = make_matern_kernel(MaternOptions{}.length_scales({Parameter{}, Parameter{}})).value();
+    const Matrix x = training_x();
+    for (const auto nu : {0.5, 1.5, 2.5, std::numeric_limits<double>::infinity()}) {
+        const auto radial = make_matern_kernel(MaternOptions{}.nu(nu)).value();
+        check_batch_ops(*radial, x);
+    }
+    const Eigen::MatrixXd weights = Eigen::MatrixXd::Ones(x.rows(), x.rows());
+    Vector expected = Vector::Zero(kernel->parameter_count());
+    Vector actual = expected;
+    kernel->Kernel::contract(x, weights, 1.0, expected);
+    kernel->contract(x, weights, 1.0, actual);
+    EXPECT_TRUE(actual.isApprox(expected));
+    Vector a = Vector::Zero(2), b = a, c = a, d = a, e = a, f = a;
+    const Vector point = x.row(0).transpose();
+    const Vector y = training_y();
+    kernel->Kernel::contract_spatial_gradients(point, x, y, y, true, a, b, c);
+    kernel->contract_spatial_gradients(point, x, y, y, true, d, e, f);
+    EXPECT_TRUE(a.isApprox(d));
+    EXPECT_TRUE(b.isApprox(e));
+    EXPECT_TRUE(c.isApprox(f));
 }
 
 } // namespace

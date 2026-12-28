@@ -76,8 +76,10 @@ void likelihood_gradient(benchmark::State &state) {
 // NOLINTNEXTLINE(bugprone-throwing-static-initialization,cppcoreguidelines-owning-memory,cppcoreguidelines-avoid-non-const-global-variables)
 BENCHMARK(likelihood_gradient)->RangeMultiplier(2)->Range(64, 512)->Complexity();
 
-void ard_matern25_likelihood_gradient(benchmark::State &state) {
-    constexpr Eigen::Index dimensions = 32;
+enum class Operation { Fit, Predict, Gradient };
+
+template <Operation op> void ard_matern25(benchmark::State &state) {
+    const Eigen::Index dimensions = state.range(1);
     const auto count = static_cast<Eigen::Index>(state.range(0));
     std::mt19937 random(5003);
     std::uniform_real_distribution<double> uniform(-1.0, 1.0);
@@ -90,21 +92,34 @@ void ard_matern25_likelihood_gradient(benchmark::State &state) {
     const Vector y = x.col(0).array().sin();
     GPROptions options;
     options.optimize = false;
-    const std::vector<Parameter> scales(static_cast<std::size_t>(dimensions), Parameter{0.8});
+    const double length = std::sqrt(static_cast<double>(dimensions));
+    const std::vector<Parameter> scales(static_cast<std::size_t>(dimensions), Parameter{length});
     auto kernel = make_matern_ard_kernel(scales, 2.5, {0.5}, {0.001, 1e-8, 0.5}).value();
     GaussianProcessRegressor model(std::move(kernel), options);
     model.fit(x, y).value();
     const Vector theta = model.kernel().theta();
+    const Matrix query = x.topRows(128);
     for (auto iteration : state) {
         (void)iteration;
-        auto result = model.log_marginal_likelihood(theta).value();
-        benchmark::DoNotOptimize(result.value);
-        benchmark::DoNotOptimize(result.gradient.data());
+        if (op == Operation::Fit) {
+            model.fit(x, y).value();
+            benchmark::DoNotOptimize(model.log_marginal_likelihood().value());
+        } else if (op == Operation::Predict) {
+            auto pred = model.predict(query).value();
+            benchmark::DoNotOptimize(pred.mean.data());
+            benchmark::DoNotOptimize(pred.standard_deviation.data());
+        } else {
+            auto result = model.log_marginal_likelihood(theta).value();
+            benchmark::DoNotOptimize(result.value);
+            benchmark::DoNotOptimize(result.gradient.data());
+        }
     }
 }
-// Google Benchmark owns the registration.
-// NOLINTNEXTLINE(bugprone-throwing-static-initialization,cppcoreguidelines-owning-memory,cppcoreguidelines-avoid-non-const-global-variables)
-BENCHMARK(ard_matern25_likelihood_gradient)->Arg(256)->Arg(512);
+// NOLINTBEGIN(bugprone-throwing-static-initialization,cppcoreguidelines-owning-memory,cppcoreguidelines-avoid-non-const-global-variables)
+BENCHMARK_TEMPLATE(ard_matern25, Operation::Fit)->ArgsProduct({{256, 512}, {50, 60, 70}});
+BENCHMARK_TEMPLATE(ard_matern25, Operation::Predict)->ArgsProduct({{256, 512}, {50, 60, 70}});
+BENCHMARK_TEMPLATE(ard_matern25, Operation::Gradient)->ArgsProduct({{256, 512}, {32, 50, 60, 70}});
+// NOLINTEND(bugprone-throwing-static-initialization,cppcoreguidelines-owning-memory,cppcoreguidelines-avoid-non-const-global-variables)
 
 void exact_tune_fit(benchmark::State &state) {
     constexpr Eigen::Index dimensions = 10;

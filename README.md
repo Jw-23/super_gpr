@@ -1,7 +1,7 @@
 # super_gpr
 
 精简的 C++14 单输出高斯过程回归（GPR）与贝叶斯优化（BO）库。
-使用非模板运行时多态 `Kernel` 接口（零 `n × n` 临时矩阵批处理）、LAPACKE Cholesky 分解、
+使用非模板运行时多态 `Kernel` 接口（批量计算，乘积核会使用矩阵工作区）、LAPACKE Cholesky 分解、
 解析 LML 梯度和内置 L-BFGS-B 超参数优化，提供预测均值、标准差、完整协方差、
 解析输入导数、两阶段采集优化及支持约束 / TuRBO-1 信任域的 `BayesianOptimizer`。
 
@@ -29,7 +29,32 @@ target_link_libraries(your_application PRIVATE super_gpr::super_gpr)
 拟合、预测、LML 与采集优化通过 Boost.Outcome v2 的 `GPRResult<T>` 返回结果，
 独立的 `minimize_lbfgsb()` 返回 `LBFGSBResult`。
 
-## 示例
+## 快速拟合
+
+`x` 每行一个样本，每列一个特征，`y` 每个样本一个标量。以下函数可直接用于 50–70 维连续输入。
+
+```cpp
+#include <super_gpr/gpr.hpp>
+
+using namespace super_gpr;
+
+GPRResult<Prediction> regress(const Matrix &x, const Vector &y, const Matrix &query) {
+    BOOST_OUTCOME_TRY(auto gp, fit_gpr(x, y));
+    return gp.predict(query, PredictionTarget::Latent);
+}
+```
+
+`fit_gpr` 标准化输入和输出，使用 Matérn 5/2 ARD 核、自动抖动和默认 500 ms 调参预算。
+每个长度尺度从 `sqrt(特征数)` 开始，以初值为中心设置对数参数高斯先验。预测自动还原输出尺度。
+需要自定义核、训练噪声或预算时，使用下面的显式构造方式。
+
+- `predict(x)` 默认返回观测均值与标准差，包含核的观测噪声。`PredictionTarget::Latent` 预测潜在函数。
+- `Covariance::Full` 额外返回完整协方差。原有布尔参数重载仍可使用。
+- **行为变更**：首次拟合成功前，`predict()` 返回 `GPRError::NotFitted`。使用 `is_fitted()` 检查状态。先验预测请改用 `predict_prior(x)`，它在当前核的坐标系中计算，不做输入或输出变换。
+- 构造时禁止传入 `nullptr`，空的智能指针会抛出 `std::invalid_argument`。
+- 使用 `sample_noise` 时，方差以模型输出为单位。两参数 `append_observation` 缺少新样本方差，会返回 `InvalidSampleNoiseSize`。请补齐方差向量后重新构造并拟合。
+
+## 自定义示例
 
 ```cpp
 #include <super_gpr/acquisition.hpp>
@@ -51,11 +76,32 @@ options.optimizer_restarts = 2;
 GaussianProcessRegressor gp(std::move(kernel), options);
 gp.fit(x, y).value();
 
-auto prediction = gp.predict(x, true).value();
+auto prediction = gp.predict(x, PredictionTarget::Observation, Covariance::Full).value();
 
 Bounds bounds{Vector::Constant(1, -2.0), Vector::Constant(1, 2.0)};
 auto next = optimize_acquisition(gp, LogEI(y.minCoeff()), bounds).value();
 ```
+
+## 核组合与错误处理
+
+可直接组合配置对象。以下示例只在 Matérn 项上保留观测噪声，避免叠加两个默认噪声项。
+
+```cpp
+GPRResult<Prediction> regress_custom(const Matrix &x, const Vector &y, const Matrix &query) {
+    auto kernel = 2.0 * RBFOptions{}.no_noise() + MaternOptions{}.nu(1.5);
+    GPROptions options;
+    options.standardize_x = true;
+    options.normalize_y = true;
+    BOOST_OUTCOME_TRY(auto gp, fit_gpr(x, y, std::move(kernel), options));
+    return gp.predict(query);
+}
+```
+
+传入核时，拟合使用显式的 `GPROptions` 或该结构的默认值，不自动设置 ARD 和先验。
+组合得到的 `KernelSpec` 可复制，复制时克隆核树，移动时转移所有权。构造错误由
+`build()` 或 `fit_gpr()` 返回。失败时用 `error_message(result.error())` 获取说明。
+自定义核只需实现参数管理、输入验证、标量值和导数等纯虚函数，批量接口默认逐点计算。
+内部虚函数表有变更，升级后请重新编译依赖该库的代码。
 
 ## 内置 Kernel
 
@@ -116,6 +162,19 @@ cmake --preset release -DCMAKE_CXX_STANDARD=14
 cmake --build --preset release
 ctest --preset release
 ./build/release/bin/super_gpr_benchmarks --benchmark_min_time=0.1s
+# 固定超参数拟合、128 个查询点的预测、似然梯度。参数依次为训练样本数、特征数。
+OPENBLAS_NUM_THREADS=1 ./build/release/bin/super_gpr_benchmarks --benchmark_filter=ard_matern25 \
+  --benchmark_repetitions=5 --benchmark_out=build/candidate.json --benchmark_out_format=json
+# 用相同配置在基准版本保存 build/baseline.json 后，比较耗时中位数，默认允许 5% 波动。
+python3 benchmarks/compare.py build/baseline.json build/candidate.json
+cmake --build --preset release --target gpr_quality
+OPENBLAS_NUM_THREADS=1 ./build/release/bin/gpr_quality > build/quality.csv
 ```
 
 参考实现：[scikit-learn Gaussian Processes](https://scikit-learn.org/stable/modules/gaussian_process.html)。
+
+
+`gpr_quality` 在 50、60、70 维的稠密和稀疏合成函数上，对每个组合使用三个随机种子、
+128 个训练点和 256 个独立测试点。比较各向同性、ARD、ARD 热启动和 ARD 加 asinh 变换。
+为便于比较收敛结果，关闭时间限制。热启动先拟合前 120 个样本，计时只包含随后 128 个样本的重新拟合。
+输出包括原尺度 RMSE、95% 预测区间覆盖率、拟合毫秒数和收敛标志。这些指标只评估回归，不代表贝叶斯优化效果。

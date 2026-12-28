@@ -15,6 +15,38 @@
 #include <vector>
 
 namespace super_gpr {
+const char *error_message(GPRError error) noexcept {
+    switch (error) {
+    case GPRError::InvalidTrainingShape: return "Check training input and target shapes";
+    case GPRError::InvalidSampleNoiseSize: return "Provide one noise variance per training row";
+    case GPRError::NegativeOptimizerRestarts: return "Optimizer restart count must be nonnegative";
+    case GPRError::InvalidPrior: return "Check prior dimensions and standard deviations";
+    case GPRError::NonFiniteRestartBounds: return "Random restarts require finite bounds";
+    case GPRError::NonPositiveDefiniteCovariance: return "Covariance is not positive definite";
+    case GPRError::NotFitted: return "Fit the model before predicting or evaluating its likelihood";
+    case GPRError::InvalidThetaSize: return "Expected one log parameter per free hyperparameter";
+    case GPRError::InvalidOptimizerBounds: return "Check lower and upper bounds";
+    case GPRError::InvalidOptimizerOptions: return "Invalid optimizer options";
+    case GPRError::InvalidPredictionShape: return "Prediction features must match training features";
+    case GPRError::NoAcquisitionCandidates: return "No acquisition candidates available";
+    case GPRError::InvalidKernelInput: return "Input dimensions do not match the kernel";
+    case GPRError::NoFiniteObjective: return "No finite objective value found";
+    case GPRError::NonFiniteCandidates: return "Candidates must be finite";
+    case GPRError::InvalidBatchSize: return "Batch size must be positive";
+    case GPRError::NonFiniteAcquisition: return "Acquisition result is not finite";
+    case GPRError::InvalidKernelParameters: return "Check kernel parameters and bounds";
+    case GPRError::InvalidMaternNu: return "Matérn smoothness must be 0.5, 1.5, 2.5 or infinity";
+    case GPRError::CallbackFailed: return "Optimizer callback failed";
+    case GPRError::NonFiniteTrainingData: return "Training data must be finite";
+    case GPRError::InvalidTrainingNoise: return "Noise variances must be finite and nonnegative";
+    case GPRError::NonFiniteTrainingResult: return "Training result is not finite";
+    case GPRError::InvalidTheta: return "Invalid log hyperparameter";
+    case GPRError::NonFinitePrediction: return "Prediction inputs and results must be finite";
+    case GPRError::NegativePredictiveVariance: return "Predictive variance is negative";
+    }
+    return "Unknown GPR error";
+}
+
 namespace detail {
 namespace {
 
@@ -99,30 +131,6 @@ double final_fit_reserve_ms(Eigen::Index rows) {
         return 45.0;
     }
     return 15.0;
-}
-
-GPRResult<void> factor_with_optional_jitter(Cholesky &factor, Eigen::MatrixXd &buffer,
-                                            bool adaptive_jitter, double &used_jitter) {
-    used_jitter = 0.0;
-    if (!adaptive_jitter) {
-        return factor.compute(std::move(buffer));
-    }
-    const Eigen::MatrixXd base = std::move(buffer);
-    for (const double jitter : kJitterLadder) {
-        Eigen::MatrixXd attempt = base;
-        if (jitter > 0.0) {
-            attempt.diagonal().array() += jitter;
-        }
-        auto status = factor.compute(std::move(attempt));
-        if (status) {
-            used_jitter = jitter;
-            return status;
-        }
-        if (status.error() != GPRError::NonPositiveDefiniteCovariance) {
-            return status;
-        }
-    }
-    return boost::outcome_v2::failure(GPRError::NonPositiveDefiniteCovariance);
 }
 
 void sample_restart_point(const Bounds &bounds, std::mt19937_64 &random, Vector &point) {
@@ -645,9 +653,8 @@ GPRResult<bool> GPREngine::fit_validated(const Matrix &x, const Vector &y, Kerne
         BOOST_OUTCOME_TRY(optimize_kernel(candidate_kernel));
         mutated = true;
     }
-    Eigen::MatrixXd cov_matrix = training_covariance(candidate_kernel);
-    BOOST_OUTCOME_TRY(
-        factor_with_optional_jitter(cholesky_, cov_matrix, options_.adaptive_jitter, used_jitter_));
+    Eigen::MatrixXd buffer;
+    BOOST_OUTCOME_TRY(factor_training(candidate_kernel, cholesky_, buffer, used_jitter_));
     weights_ = cholesky_.solve(y_).col(0);
     likelihood_ = likelihood_value(cholesky_, weights_);
     if (!std::isfinite(likelihood_)) {
@@ -670,10 +677,18 @@ void GPREngine::fill_training_covariance(const Kernel &kernel, double extra_jitt
     }
 }
 
-Eigen::MatrixXd GPREngine::training_covariance(const Kernel &kernel, double extra_jitter) const {
-    Eigen::MatrixXd matrix;
-    fill_training_covariance(kernel, extra_jitter, matrix);
-    return matrix;
+GPRResult<void> GPREngine::factor_training(const Kernel &kernel, Cholesky &factor,
+                                           Eigen::MatrixXd &buffer, double &used_jitter) const {
+    // Factor in place. Rebuild only on the uncommon failed-Cholesky path.
+    for (double jitter : kJitterLadder) {
+        fill_training_covariance(kernel, jitter, buffer);
+        auto status = factor.compute(std::move(buffer));
+        if (status || !options_.adaptive_jitter || status.error() != GPRError::NonPositiveDefiniteCovariance) {
+            used_jitter = jitter;
+            return status;
+        }
+    }
+    return boost::outcome_v2::failure(GPRError::NonPositiveDefiniteCovariance);
 }
 
 double GPREngine::likelihood_value(const Cholesky &factor, const Eigen::VectorXd &weights) const {
@@ -719,10 +734,9 @@ GPRResult<double> GPREngine::loo_log_predictive_density() const {
 GPRResult<Likelihood> GPREngine::evaluate_likelihood_with_buffer(const Kernel &kernel,
                                                                  Eigen::MatrixXd &buffer,
                                                                  double *used_jitter) const {
-    fill_training_covariance(kernel, 0.0, buffer);
     Cholesky factor;
     double local_jitter = 0.0;
-    BOOST_OUTCOME_TRY(factor_with_optional_jitter(factor, buffer, options_.adaptive_jitter, local_jitter));
+    BOOST_OUTCOME_TRY(factor_training(kernel, factor, buffer, local_jitter));
     if (used_jitter != nullptr) {
         *used_jitter = local_jitter;
     }
@@ -854,7 +868,11 @@ GPRResult<Prediction> GPREngine::predict(const Matrix &x, bool return_covariance
     }
     BOOST_OUTCOME_TRY(kernel.validate_input(x.cols()));
     const bool same = target == PredictionTarget::Observation;
-    const Matrix query = fitted_ && options_.standardize_x ? transform_x(x) : x;
+    Matrix transformed;
+    if (fitted_ && options_.standardize_x) {
+        transformed = transform_x(x);
+    }
+    const Matrix &query = fitted_ && options_.standardize_x ? transformed : x;
     if (!query.allFinite()) {
         return boost::outcome_v2::failure(GPRError::NonFinitePrediction);
     }
@@ -963,6 +981,10 @@ GPRResult<PosteriorPoint> GPREngine::posterior_with_gradients(Point point, Predi
 GPRResult<void> GPREngine::append_observation(Point x_new, double y_new, const Kernel &kernel) {
     if (!fitted_) {
         return boost::outcome_v2::failure(GPRError::NotFitted);
+    }
+    // A two-argument append cannot supply the variance for a new row.
+    if (options_.sample_noise.size() != 0) {
+        return boost::outcome_v2::failure(GPRError::InvalidSampleNoiseSize);
     }
     if (x_new.size() != x_.cols()) {
         return boost::outcome_v2::failure(GPRError::InvalidTrainingShape);
@@ -1073,6 +1095,36 @@ Matrix map_unit_to_bounds(const Matrix &unit_points, const Bounds &bounds) {
 
 } // namespace detail
 
+GPRResult<GaussianProcessRegressor> fit_gpr(const Matrix &x, const Vector &y, KernelSpec kernel,
+                                           GPROptions options) {
+    BOOST_OUTCOME_TRY(auto owned, std::move(kernel).build());
+    GaussianProcessRegressor model(std::move(owned), std::move(options));
+    BOOST_OUTCOME_TRY(model.fit(x, y));
+    return model;
+}
+
+GPRResult<GaussianProcessRegressor> fit_gpr(const Matrix &x, const Vector &y) {
+    if (x.rows() == 0 || x.cols() == 0 || x.rows() != y.size()) {
+        return boost::outcome_v2::failure(GPRError::InvalidTrainingShape);
+    }
+    // Standardized pairwise distances grow as sqrt(d). Center the log-scale
+    // prior there so distant points still interact at initialization.
+    const double length = std::sqrt(static_cast<double>(x.cols()));
+    std::vector<Parameter> scales(static_cast<std::size_t>(x.cols()),
+                                  Parameter::range(length, 0.01, 10.0 * length));
+    BOOST_OUTCOME_TRY(auto kernel, make_matern_ard_kernel(std::move(scales)));
+    GPROptions options;
+    options.standardize_x = true;
+    options.normalize_y = true;
+    options.adaptive_jitter = true;
+    options.prior.mean = kernel->theta();
+    options.prior.standard_deviation = Vector::Constant(kernel->parameter_count(), 1.5);
+    options.prior.standard_deviation.tail(1).setConstant(2.5);
+    GaussianProcessRegressor model(std::move(kernel), std::move(options));
+    BOOST_OUTCOME_TRY(model.fit(x, y));
+    return model;
+}
+
 GPRResult<void> GaussianProcessRegressor::fit(const Matrix &x, const Vector &y) {
     BOOST_OUTCOME_TRY(engine_.validate_fit_inputs(x, y, *kernel_));
     detail::GPREngine candidate_engine(engine_.options());
@@ -1115,6 +1167,9 @@ GPRResult<Likelihood> GaussianProcessRegressor::log_posterior(Point theta) const
 
 GPRResult<Prediction> GaussianProcessRegressor::predict(const Matrix &x, bool return_covariance,
                                                         PredictionTarget target) const {
+    if (!is_fitted()) {
+        return boost::outcome_v2::failure(GPRError::NotFitted);
+    }
     return engine_.predict(x, return_covariance, target, *kernel_);
 }
 

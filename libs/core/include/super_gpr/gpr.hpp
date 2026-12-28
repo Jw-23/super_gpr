@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include <super_gpr/kernel.hpp>
 #include <super_gpr/optimizer.hpp>
 #include <utility>
@@ -18,7 +19,7 @@ struct GaussianLogPrior {
 
 struct GPROptions {
     double alpha = 1e-10;
-    Vector sample_noise;
+    Vector sample_noise; // Per-row variances in model units. Replaces alpha.
     bool normalize_y = false;
     bool standardize_x = false;
     bool optimize = true;
@@ -35,6 +36,7 @@ struct Likelihood {
     Vector gradient;
 };
 
+enum class Covariance { Marginal, Full };
 enum class PredictionTarget { Observation, Latent };
 
 struct Prediction {
@@ -102,7 +104,8 @@ private:
     GPRResult<void> standardize_inputs(const Matrix &x, const Vector &y);
     Matrix transform_x(const Matrix &x) const;
     void fill_training_covariance(const Kernel &kernel, double extra_jitter, Eigen::MatrixXd &buffer) const;
-    Eigen::MatrixXd training_covariance(const Kernel &kernel, double extra_jitter = 0.0) const;
+    GPRResult<void> factor_training(const Kernel &kernel, Cholesky &factor, Eigen::MatrixXd &buffer,
+                                    double &used_jitter) const;
     GPRResult<Likelihood> evaluate_likelihood_with_buffer(const Kernel &kernel, Eigen::MatrixXd &buffer,
                                                           double *used_jitter = nullptr) const;
     double likelihood_value(const Cholesky &factor, const Eigen::VectorXd &weights) const;
@@ -131,10 +134,15 @@ private:
 
 class GaussianProcessRegressor {
 public:
+    GaussianProcessRegressor(std::nullptr_t, GPROptions = {}) = delete;
     explicit GaussianProcessRegressor(std::unique_ptr<Kernel> kernel, GPROptions options = {})
-        : kernel_(std::move(kernel)), engine_(std::move(options)) {}
+        : kernel_(std::move(kernel)), engine_(std::move(options)) {
+        if (!kernel_) {
+            throw std::invalid_argument("GaussianProcessRegressor requires a non-null kernel");
+        }
+    }
     explicit GaussianProcessRegressor(const Kernel &kernel, GPROptions options = {})
-        : kernel_(kernel.clone()), engine_(std::move(options)) {}
+        : GaussianProcessRegressor(kernel.clone(), std::move(options)) {}
 
     GaussianProcessRegressor(const GaussianProcessRegressor &other)
         : kernel_(other.kernel_ ? other.kernel_->clone() : nullptr), engine_(other.engine_) {}
@@ -149,6 +157,7 @@ public:
     GaussianProcessRegressor &operator=(GaussianProcessRegressor &&) noexcept = default;
     ~GaussianProcessRegressor() = default;
 
+    bool is_fitted() const { return engine_.is_fitted(); }
     GPRResult<void> fit(const Matrix &x, const Vector &y);
     GPRResult<void> append_observation(Point x_new, double y_new);
 
@@ -165,8 +174,20 @@ public:
     GPRResult<double> log_posterior() const { return engine_.log_posterior(kernel_->theta()); }
     GPRResult<Likelihood> log_posterior(Point theta) const;
 
-    GPRResult<Prediction> predict(const Matrix &x, bool return_covariance = false,
+    // Posterior prediction requires a successful fit.
+    GPRResult<Prediction> predict(const Matrix &x, PredictionTarget target = PredictionTarget::Observation,
+                                  Covariance covariance = Covariance::Marginal) const {
+        return predict(x, covariance == Covariance::Full, target);
+    }
+    // Compatibility with the original bool overload.
+    GPRResult<Prediction> predict(const Matrix &x, bool return_covariance,
                                   PredictionTarget target = PredictionTarget::Observation) const;
+
+    // Evaluate the current kernel in its own coordinates, without training data or normalization.
+    GPRResult<Prediction> predict_prior(const Matrix &x, PredictionTarget target = PredictionTarget::Observation,
+                                        Covariance covariance = Covariance::Marginal) const {
+        return detail::GPREngine{}.predict(x, covariance == Covariance::Full, target, *kernel_);
+    }
 
     GPRResult<Eigen::Index> n_features_in() const { return engine_.n_features_in(); }
     GPRResult<double> mean_offset() const { return engine_.mean_offset(); }
@@ -180,5 +201,12 @@ private:
     std::unique_ptr<Kernel> kernel_;
     detail::GPREngine engine_;
 };
+
+// Explicit configurations use GPROptions defaults, just like the constructor.
+GPRResult<GaussianProcessRegressor> fit_gpr(const Matrix &x, const Vector &y, KernelSpec kernel,
+                                           GPROptions options = {});
+
+// Standardized Matérn 5/2 with one regularized length scale per feature.
+GPRResult<GaussianProcessRegressor> fit_gpr(const Matrix &x, const Vector &y);
 
 } // namespace super_gpr

@@ -25,132 +25,120 @@ bool valid_matern_nu(double nu) {
     return nu == 0.5 || nu == 1.5 || nu == 2.5 || std::isinf(nu);
 }
 
+// Eigen vectorizes the contiguous feature dimension, including the scalar tail.
+double scaled_dist2_points(Point x, Point y, const detail::LengthScales &params) {
+    const auto &inv = params.inverse_values();
+    if (inv.size() == 1) {
+        return ((x - y) * inv[0]).squaredNorm();
+    }
+    return (x - y).cwiseProduct(inv).squaredNorm();
+}
+
 double scaled_dist2_row(const MatrixView &a, Eigen::Index row_a, const MatrixView &b, Eigen::Index row_b,
-                        const ParameterList &params) {
-    const Eigen::Index dims = a.cols();
-    const bool iso = params.size() == 1;
-    double sum = 0.0;
-    if (iso) {
-        const double inv_l = 1.0 / params.value(0);
-        for (Eigen::Index col = 0; col < dims; ++col) {
-            const double u = (a(row_a, col) - b(row_b, col)) * inv_l;
-            sum += u * u;
-        }
-        return sum;
+                        const detail::LengthScales &params) {
+    const auto delta = (a.row(row_a) - b.row(row_b)).transpose();
+    const auto &inv = params.inverse_values();
+    if (inv.size() == 1) {
+        return (delta * inv[0]).squaredNorm();
     }
-    for (Eigen::Index col = 0; col < dims; ++col) {
-        const double u = (a(row_a, col) - b(row_b, col)) / params.value(static_cast<std::size_t>(col));
-        sum += u * u;
-    }
-    return sum;
+    return delta.cwiseProduct(inv).squaredNorm();
 }
 
-double scaled_dist2_points(Point x, Point y, const ParameterList &params) {
-    const Eigen::Index dims = x.size();
-    const bool iso = params.size() == 1;
-    double sum = 0.0;
-    if (iso) {
-        const double inv_l = 1.0 / params.value(0);
-        for (Eigen::Index col = 0; col < dims; ++col) {
-            const double u = (x[col] - y[col]) * inv_l;
-            sum += u * u;
-        }
-        return sum;
-    }
-    for (Eigen::Index col = 0; col < dims; ++col) {
-        const double u = (x[col] - y[col]) / params.value(static_cast<std::size_t>(col));
-        sum += u * u;
-    }
-    return sum;
-}
+struct RadialTerms {
+    double value;
+    double coefficient; // dK / d(log length_k) = coefficient * scaled_delta_k^2
+};
 
-double matern_eval(double r2, double nu) {
+inline RadialTerms matern_terms(double r2, double nu) {
+    if (nu == 2.5) {
+        const double z = std::sqrt(5.0) * std::sqrt(r2);
+        if (-z < kExpUnderflowCutoff) {
+            return {0.0, 0.0};
+        }
+        const double e = std::exp(-z);
+        return {(1.0 + z + z * z / 3.0) * e, (5.0 / 3.0) * (1.0 + z) * e};
+    }
     if (std::isinf(nu)) {
-        const double arg = -0.5 * r2;
-        return arg < kExpUnderflowCutoff ? 0.0 : std::exp(arg);
+        const double k = -0.5 * r2 < kExpUnderflowCutoff ? 0.0 : std::exp(-0.5 * r2);
+        return {k, k};
     }
     if (r2 == 0.0) {
-        return 1.0;
+        return {1.0, 0.0};
     }
     const double r = std::sqrt(r2);
+    const double z = nu == 0.5 ? r : std::sqrt(3.0) * r;
+    if (-z < kExpUnderflowCutoff) {
+        return {0.0, 0.0};
+    }
+    const double e = std::exp(-z);
     if (nu == 0.5) {
-        return -r < kExpUnderflowCutoff ? 0.0 : std::exp(-r);
+        return {e, e / r};
     }
-    if (nu == 1.5) {
-        const double z = std::sqrt(3.0) * r;
-        return -z < kExpUnderflowCutoff ? 0.0 : (1.0 + z) * std::exp(-z);
-    }
-    const double z = std::sqrt(5.0) * r;
-    return -z < kExpUnderflowCutoff ? 0.0 : (1.0 + z + z * z / 3.0) * std::exp(-z);
+    return {(1.0 + z) * e, 3.0 * e};
 }
 
-// Returns coefficient c such that dK/d(log ls_k) = c * u_k^2 and dK/dx_k = -c * u_k / ls_k.
-double matern_deriv_coeff(double r2, double nu) {
-    if (std::isinf(nu)) {
-        const double arg = -0.5 * r2;
-        return arg < kExpUnderflowCutoff ? 0.0 : std::exp(arg);
-    }
-    if (r2 == 0.0) {
+// Share the distance and exponential between amplitude and length derivatives.
+template <bool IncludeAmplitude>
+double contract_radial(const MatrixView &x, const Eigen::MatrixXd &contraction, double scale,
+                       const detail::LengthScales &params, Gradient out, double nu) {
+    double sum = IncludeAmplitude ? 0.5 * contraction.diagonal().sum() : 0.0;
+    if (params.parameter_count() == 0) {
         return 0.0;
     }
-    const double r = std::sqrt(r2);
-    if (nu == 0.5) {
-        return -r < kExpUnderflowCutoff ? 0.0 : std::exp(-r) / r;
-    }
-    if (nu == 1.5) {
-        const double z = std::sqrt(3.0) * r;
-        return -z < kExpUnderflowCutoff ? 0.0 : 3.0 * std::exp(-z);
-    }
-    const double z = std::sqrt(5.0) * r;
-    return -z < kExpUnderflowCutoff ? 0.0 : (5.0 / 3.0) * (1.0 + z) * std::exp(-z);
-}
-
-void accum_lengthscale_grad_row(const MatrixView &x, Eigen::Index i, Eigen::Index j, double weight,
-                                double coeff, const ParameterList &params, Gradient out) {
-    if (coeff == 0.0 || weight == 0.0) {
-        return;
-    }
-    const double w = weight * coeff;
-    const Eigen::Index dims = x.cols();
-    if (params.size() == 1) {
-        if (!params.is_active(0)) {
-            return;
+    const auto &inv = params.inverse_values();
+    const bool iso = inv.size() == 1;
+    Vector squares(iso ? 0 : x.cols());
+    for (Eigen::Index j = 0; j < x.rows(); ++j) {
+        for (Eigen::Index i = j + 1; i < x.rows(); ++i) {
+            const auto delta = (x.row(i) - x.row(j)).transpose();
+            double r2;
+            if (iso) {
+                r2 = (delta * inv[0]).squaredNorm();
+            } else {
+                squares = delta.cwiseProduct(inv).array().square();
+                r2 = squares.sum();
+            }
+            const auto terms = matern_terms(r2, nu);
+            if (IncludeAmplitude) {
+                sum += contraction(i, j) * terms.value;
+            }
+            const double weight = scale * contraction(i, j) * terms.coefficient;
+            if (weight == 0.0) {
+                continue;
+            }
+            if (iso) {
+                out[0] += weight * r2;
+            } else if (params.parameter_count() == x.cols()) {
+                out += weight * squares;
+            } else {
+                for (Eigen::Index k = 0; k < x.cols(); ++k) {
+                    const auto pos = params.active_index(static_cast<std::size_t>(k));
+                    if (pos >= 0) {
+                        out[pos] += weight * squares[k];
+                    }
+                }
+            }
         }
-        const double inv_l = 1.0 / params.value(0);
-        double sum = 0.0;
-        for (Eigen::Index col = 0; col < dims; ++col) {
-            const double u = (x(i, col) - x(j, col)) * inv_l;
-            sum += u * u;
-        }
-        out[params.active_index(0)] += w * sum;
-        return;
     }
-    for (Eigen::Index col = 0; col < dims; ++col) {
-        const auto idx = static_cast<std::size_t>(col);
-        if (!params.is_active(idx)) {
-            continue;
-        }
-        const double u = (x(i, col) - x(j, col)) / params.value(idx);
-        out[params.active_index(idx)] += w * u * u;
-    }
+    return scale * sum;
 }
 
 void accum_spatial_grad(Point point, const MatrixView &train_x, Point mean_weights, Point std_weights,
-                        const ParameterList &params, double nu, Gradient mean_grad, Gradient std_grad,
+                        const detail::LengthScales &params, double nu, Gradient mean_grad, Gradient std_grad,
                         Gradient diag_grad) {
     const Eigen::Index dims = point.size();
     const bool iso = params.size() == 1;
-    const double inv_l_iso = iso ? 1.0 / params.value(0) : 0.0;
+    const auto &inv = params.inverse_values();
     for (Eigen::Index row = 0; row < train_x.rows(); ++row) {
-        const double r2 = scaled_dist2_row(point.transpose(), 0, train_x, row, params);
-        const double c = matern_deriv_coeff(r2, nu);
+        const double r2 = scaled_dist2_points(point, train_x.row(row).transpose(), params);
+        const double c = matern_terms(r2, nu).coefficient;
         if (c == 0.0) {
             continue;
         }
         const double wm = -c * mean_weights[row];
         const double ws = -c * std_weights[row];
         for (Eigen::Index col = 0; col < dims; ++col) {
-            const double inv_l = iso ? inv_l_iso : 1.0 / params.value(static_cast<std::size_t>(col));
+            const double inv_l = inv[iso ? 0 : col];
             const double factor = (point[col] - train_x(row, col)) * inv_l * inv_l;
             mean_grad[col] += wm * factor;
             std_grad[col] += ws * factor;
@@ -160,6 +148,68 @@ void accum_spatial_grad(Point point, const MatrixView &train_x, Point mean_weigh
 }
 
 } // namespace
+
+// Scalar fallbacks for custom kernels. Built-ins override the hot paths.
+void Kernel::add_symmetric_covariance(const MatrixView &x, bool same, double scale,
+                                      Eigen::MatrixXd &lower) const {
+    for (Eigen::Index j = 0; j < x.rows(); ++j) {
+        for (Eigen::Index i = j; i < x.rows(); ++i) {
+            lower(i, j) += scale * value(x.row(i).transpose(), x.row(j).transpose(), same && i == j);
+        }
+    }
+}
+
+void Kernel::add_cross_covariance(const MatrixView &x, const MatrixView &y, double scale, Matrix &out) const {
+    for (Eigen::Index i = 0; i < x.rows(); ++i) {
+        for (Eigen::Index j = 0; j < y.rows(); ++j) {
+            out(i, j) += scale * value(x.row(i).transpose(), y.row(j).transpose(), false);
+        }
+    }
+}
+
+void Kernel::add_diagonal(const MatrixView &x, bool same, double scale, Vector &out) const {
+    for (Eigen::Index i = 0; i < x.rows(); ++i) {
+        out[i] += scale * value(x.row(i).transpose(), x.row(i).transpose(), same);
+    }
+}
+
+void Kernel::contract(const MatrixView &x, const Eigen::MatrixXd &weights, double scale, Gradient out) const {
+    Vector grad(parameter_count());
+    for (Eigen::Index j = 0; j < x.rows(); ++j) {
+        for (Eigen::Index i = j; i < x.rows(); ++i) {
+            gradient(x.row(i).transpose(), x.row(j).transpose(), i == j, grad);
+            out += (i == j ? 0.5 : 1.0) * scale * weights(i, j) * grad;
+        }
+    }
+}
+
+double Kernel::symmetric_inner_product(const MatrixView &x, const Eigen::MatrixXd &weights, double scale) const {
+    double sum = 0.0;
+    for (Eigen::Index j = 0; j < x.rows(); ++j) {
+        for (Eigen::Index i = j; i < x.rows(); ++i) {
+            sum += (i == j ? 0.5 : 1.0) * weights(i, j) *
+                   value(x.row(i).transpose(), x.row(j).transpose(), i == j);
+        }
+    }
+    return scale * sum;
+}
+
+void Kernel::contract_spatial_gradients(Point point, const MatrixView &x, Point mw, Point sw,
+                                        bool same, Gradient mean, Gradient stddev, Gradient diag) const {
+    Vector grad(point.size());
+    for (Eigen::Index i = 0; i < x.rows(); ++i) {
+        input_gradient(point, x.row(i).transpose(), grad);
+        mean += mw[i] * grad;
+        stddev += sw[i] * grad;
+    }
+    if (same) {
+        diagonal_gradient(point, grad);
+        diag += grad;
+    } else {
+        input_gradient(point, point, grad);
+        diag += 2.0 * grad;
+    }
+}
 
 GPRResult<void> ParameterList::init(std::vector<Parameter> params, bool allow_zero_fixed) {
     if (params.empty()) {
@@ -208,19 +258,52 @@ Bounds ParameterList::bounds() const {
     return b;
 }
 
-GPRResult<void> ParameterList::set_theta(Point log_theta) {
+GPRResult<Vector> ParameterList::decode(Point log_theta) const {
     if (log_theta.size() != parameter_count()) {
         return boost::outcome_v2::failure(GPRError::InvalidThetaSize);
     }
     if (!log_theta.allFinite()) {
         return boost::outcome_v2::failure(GPRError::InvalidTheta);
     }
+    Vector values = log_theta.unaryExpr([](double t) { return std::exp(t); });
+    if (!values.allFinite() || (values.array() <= 0.0).any()) {
+        return boost::outcome_v2::failure(GPRError::InvalidTheta);
+    }
+    return values;
+}
+
+void ParameterList::commit(Point values) {
     for (std::size_t i = 0; i < active_indices_.size(); ++i) {
-        const double val = std::exp(log_theta[static_cast<Eigen::Index>(i)]);
-        if (!std::isfinite(val) || val <= 0.0) {
-            return boost::outcome_v2::failure(GPRError::InvalidTheta);
-        }
-        values_[active_indices_[i]] = val;
+        values_[active_indices_[i]] = values[static_cast<Eigen::Index>(i)];
+    }
+}
+
+GPRResult<void> ParameterList::set_theta(Point theta) {
+    BOOST_OUTCOME_TRY(auto values, decode(theta));
+    commit(values);
+    return boost::outcome_v2::success();
+}
+
+GPRResult<void> detail::LengthScales::init(std::vector<Parameter> scales) {
+    BOOST_OUTCOME_TRY(ParameterList::init(std::move(scales)));
+    inverse_.resize(static_cast<Eigen::Index>(size()));
+    for (Eigen::Index i = 0; i < inverse_.size(); ++i) {
+        inverse_[i] = 1.0 / value(static_cast<std::size_t>(i));
+    }
+    if (!inverse_.allFinite()) {
+        return boost::outcome_v2::failure(GPRError::InvalidKernelParameters);
+    }
+    return boost::outcome_v2::success();
+}
+
+GPRResult<void> detail::LengthScales::set_theta(Point theta) {
+    BOOST_OUTCOME_TRY(auto values, decode(theta));
+    if (!values.cwiseInverse().allFinite()) {
+        return boost::outcome_v2::failure(GPRError::InvalidTheta);
+    }
+    commit(values);
+    for (Eigen::Index i = 0; i < inverse_.size(); ++i) {
+        inverse_[i] = 1.0 / value(static_cast<std::size_t>(i));
     }
     return boost::outcome_v2::success();
 }
@@ -232,133 +315,13 @@ GPRResult<std::unique_ptr<RBFKernel>> RBFKernel::create(Parameter scale) {
 }
 
 GPRResult<std::unique_ptr<RBFKernel>> RBFKernel::create(std::vector<Parameter> scales) {
-    ParameterList params;
+    detail::LengthScales params;
     BOOST_OUTCOME_TRY(params.init(std::move(scales)));
     return std::unique_ptr<RBFKernel>(new RBFKernel(std::move(params)));
 }
 
 std::unique_ptr<Kernel> RBFKernel::clone() const {
     return std::unique_ptr<Kernel>(new RBFKernel(*this));
-}
-
-GPRResult<void> RBFKernel::validate_input(Eigen::Index dimensions) const {
-    if (dimensions <= 0 || (params_.size() != 1 && static_cast<Eigen::Index>(params_.size()) != dimensions)) {
-        return boost::outcome_v2::failure(GPRError::InvalidKernelInput);
-    }
-    return boost::outcome_v2::success();
-}
-
-double RBFKernel::value(Point x, Point y, bool /*same*/) const {
-    const double arg = -0.5 * scaled_dist2_points(x, y, params_);
-    return arg < kExpUnderflowCutoff ? 0.0 : std::exp(arg);
-}
-
-void RBFKernel::gradient(Point x, Point y, bool /*same*/, Gradient out) const {
-    out.setZero();
-    const double r2 = scaled_dist2_points(x, y, params_);
-    const double arg = -0.5 * r2;
-    if (arg < kExpUnderflowCutoff) {
-        return;
-    }
-    const double k = std::exp(arg);
-    if (params_.size() == 1) {
-        if (params_.is_active(0)) {
-            out[params_.active_index(0)] = k * r2;
-        }
-        return;
-    }
-    for (Eigen::Index col = 0; col < x.size(); ++col) {
-        const auto idx = static_cast<std::size_t>(col);
-        if (params_.is_active(idx)) {
-            const double u = (x[col] - y[col]) / params_.value(idx);
-            out[params_.active_index(idx)] = k * u * u;
-        }
-    }
-}
-
-void RBFKernel::input_gradient(Point x, Point y, Gradient out) const {
-    const double arg = -0.5 * scaled_dist2_points(x, y, params_);
-    if (arg < kExpUnderflowCutoff) {
-        out.setZero();
-        return;
-    }
-    const double k = std::exp(arg);
-    for (Eigen::Index col = 0; col < x.size(); ++col) {
-        const double l = scale_at(col);
-        out[col] = -k * (x[col] - y[col]) / (l * l);
-    }
-}
-
-void RBFKernel::diagonal_gradient(Point /*x*/, Gradient out) const { out.setZero(); }
-
-void RBFKernel::add_symmetric_covariance(const MatrixView &x, bool /*same_diagonal*/, double scale,
-                                         Eigen::MatrixXd &lower) const {
-    const Eigen::Index n = x.rows();
-    for (Eigen::Index i = 0; i < n; ++i) {
-        lower(i, i) += scale;
-        for (Eigen::Index j = 0; j < i; ++j) {
-            const double arg = -0.5 * scaled_dist2_row(x, i, x, j, params_);
-            if (arg >= kExpUnderflowCutoff) {
-                lower(i, j) += scale * std::exp(arg);
-            }
-        }
-    }
-}
-
-void RBFKernel::add_cross_covariance(const MatrixView &x, const MatrixView &y, double scale,
-                                     Matrix &out) const {
-    for (Eigen::Index i = 0; i < x.rows(); ++i) {
-        for (Eigen::Index j = 0; j < y.rows(); ++j) {
-            const double arg = -0.5 * scaled_dist2_row(x, i, y, j, params_);
-            if (arg >= kExpUnderflowCutoff) {
-                out(i, j) += scale * std::exp(arg);
-            }
-        }
-    }
-}
-
-void RBFKernel::add_diagonal(const MatrixView &x, bool /*same*/, double scale, Vector &out) const {
-    out.array() += scale;
-    (void)x;
-}
-
-void RBFKernel::contract(const MatrixView &x, const Eigen::MatrixXd &contraction, double scale,
-                         Gradient out) const {
-    if (parameter_count() == 0) {
-        return;
-    }
-    const Eigen::Index n = x.rows();
-    for (Eigen::Index i = 0; i < n; ++i) {
-        for (Eigen::Index j = 0; j < i; ++j) {
-            const double r2 = scaled_dist2_row(x, i, x, j, params_);
-            const double arg = -0.5 * r2;
-            if (arg >= kExpUnderflowCutoff) {
-                accum_lengthscale_grad_row(x, i, j, scale * contraction(i, j), std::exp(arg), params_, out);
-            }
-        }
-    }
-}
-
-double RBFKernel::symmetric_inner_product(const MatrixView &x, const Eigen::MatrixXd &contraction,
-                                          double scale) const {
-    const Eigen::Index n = x.rows();
-    double sum = 0.5 * contraction.diagonal().sum();
-    for (Eigen::Index i = 0; i < n; ++i) {
-        for (Eigen::Index j = 0; j < i; ++j) {
-            const double arg = -0.5 * scaled_dist2_row(x, i, x, j, params_);
-            if (arg >= kExpUnderflowCutoff) {
-                sum += contraction(i, j) * std::exp(arg);
-            }
-        }
-    }
-    return scale * sum;
-}
-
-void RBFKernel::contract_spatial_gradients(Point point, const MatrixView &train_x, Point mean_weights,
-                                           Point std_weights, bool /*same*/, Gradient mean_grad,
-                                           Gradient std_grad, Gradient diag_grad) const {
-    accum_spatial_grad(point, train_x, mean_weights, std_weights, params_,
-                       std::numeric_limits<double>::infinity(), mean_grad, std_grad, diag_grad);
 }
 
 // --- MaternKernel ---
@@ -371,7 +334,7 @@ GPRResult<std::unique_ptr<MaternKernel>> MaternKernel::create(std::vector<Parame
     if (!valid_matern_nu(nu)) {
         return boost::outcome_v2::failure(GPRError::InvalidMaternNu);
     }
-    ParameterList params;
+    detail::LengthScales params;
     BOOST_OUTCOME_TRY(params.init(std::move(scales)));
     return std::unique_ptr<MaternKernel>(new MaternKernel(std::move(params), nu));
 }
@@ -380,21 +343,23 @@ std::unique_ptr<Kernel> MaternKernel::clone() const {
     return std::unique_ptr<Kernel>(new MaternKernel(*this));
 }
 
-GPRResult<void> MaternKernel::validate_input(Eigen::Index dimensions) const {
+namespace detail {
+
+GPRResult<void> MaternBase::validate_input(Eigen::Index dimensions) const {
     if (dimensions <= 0 || (params_.size() != 1 && static_cast<Eigen::Index>(params_.size()) != dimensions)) {
         return boost::outcome_v2::failure(GPRError::InvalidKernelInput);
     }
     return boost::outcome_v2::success();
 }
 
-double MaternKernel::value(Point x, Point y, bool /*same*/) const {
-    return matern_eval(scaled_dist2_points(x, y, params_), nu_);
+double MaternBase::value(Point x, Point y, bool /*same*/) const {
+    return matern_terms(scaled_dist2_points(x, y, params_), nu_).value;
 }
 
-void MaternKernel::gradient(Point x, Point y, bool /*same*/, Gradient out) const {
+void MaternBase::gradient(Point x, Point y, bool /*same*/, Gradient out) const {
     out.setZero();
     const double r2 = scaled_dist2_points(x, y, params_);
-    const double c = matern_deriv_coeff(r2, nu_);
+    const double c = matern_terms(r2, nu_).coefficient;
     if (c == 0.0) {
         return;
     }
@@ -413,8 +378,8 @@ void MaternKernel::gradient(Point x, Point y, bool /*same*/, Gradient out) const
     }
 }
 
-void MaternKernel::input_gradient(Point x, Point y, Gradient out) const {
-    const double c = matern_deriv_coeff(scaled_dist2_points(x, y, params_), nu_);
+void MaternBase::input_gradient(Point x, Point y, Gradient out) const {
+    const double c = matern_terms(scaled_dist2_points(x, y, params_), nu_).coefficient;
     if (c == 0.0) {
         out.setZero();
         return;
@@ -425,65 +390,68 @@ void MaternKernel::input_gradient(Point x, Point y, Gradient out) const {
     }
 }
 
-void MaternKernel::diagonal_gradient(Point /*x*/, Gradient out) const { out.setZero(); }
+void MaternBase::diagonal_gradient(Point /*x*/, Gradient out) const {
+    out.setZero();
+}
 
-void MaternKernel::add_symmetric_covariance(const MatrixView &x, bool /*same_diagonal*/, double scale,
-                                            Eigen::MatrixXd &lower) const {
+void MaternBase::add_symmetric_covariance(const MatrixView &x, bool /*same_diagonal*/, double scale,
+                                          Eigen::MatrixXd &lower) const {
     const Eigen::Index n = x.rows();
     for (Eigen::Index i = 0; i < n; ++i) {
         lower(i, i) += scale;
         for (Eigen::Index j = 0; j < i; ++j) {
-            lower(i, j) += scale * matern_eval(scaled_dist2_row(x, i, x, j, params_), nu_);
+            lower(i, j) += scale * matern_terms(scaled_dist2_row(x, i, x, j, params_), nu_).value;
         }
     }
 }
 
-void MaternKernel::add_cross_covariance(const MatrixView &x, const MatrixView &y, double scale,
-                                        Matrix &out) const {
+void MaternBase::add_cross_covariance(const MatrixView &x, const MatrixView &y, double scale,
+                                      Matrix &out) const {
     for (Eigen::Index i = 0; i < x.rows(); ++i) {
         for (Eigen::Index j = 0; j < y.rows(); ++j) {
-            out(i, j) += scale * matern_eval(scaled_dist2_row(x, i, y, j, params_), nu_);
+            out(i, j) += scale * matern_terms(scaled_dist2_row(x, i, y, j, params_), nu_).value;
         }
     }
 }
 
-void MaternKernel::add_diagonal(const MatrixView &x, bool /*same*/, double scale, Vector &out) const {
+void MaternBase::add_diagonal(const MatrixView &x, bool /*same*/, double scale, Vector &out) const {
     out.array() += scale;
     (void)x;
 }
 
-void MaternKernel::contract(const MatrixView &x, const Eigen::MatrixXd &contraction, double scale,
-                            Gradient out) const {
-    if (parameter_count() == 0) {
-        return;
-    }
-    const Eigen::Index n = x.rows();
-    for (Eigen::Index i = 0; i < n; ++i) {
-        for (Eigen::Index j = 0; j < i; ++j) {
-            const double c = matern_deriv_coeff(scaled_dist2_row(x, i, x, j, params_), nu_);
-            accum_lengthscale_grad_row(x, i, j, scale * contraction(i, j), c, params_, out);
-        }
-    }
+void MaternBase::contract(const MatrixView &x, const Eigen::MatrixXd &contraction, double scale,
+                          Gradient out) const {
+    contract_radial<false>(x, contraction, scale, params_, out, nu_);
 }
 
-double MaternKernel::symmetric_inner_product(const MatrixView &x, const Eigen::MatrixXd &contraction,
-                                             double scale) const {
+double MaternBase::contract_with_amplitude(const MatrixView &x, const Eigen::MatrixXd &weights,
+                                          double scale, Gradient out) const {
+    if (parameter_count() == 0) {
+        return symmetric_inner_product(x, weights, scale);
+    }
+    return contract_radial<true>(x, weights, scale, params_, out, nu_);
+}
+
+double MaternBase::symmetric_inner_product(const MatrixView &x, const Eigen::MatrixXd &contraction,
+                                           double scale) const {
     const Eigen::Index n = x.rows();
     double sum = 0.5 * contraction.diagonal().sum();
     for (Eigen::Index i = 0; i < n; ++i) {
         for (Eigen::Index j = 0; j < i; ++j) {
-            sum += contraction(i, j) * matern_eval(scaled_dist2_row(x, i, x, j, params_), nu_);
+            sum += contraction(i, j) * matern_terms(scaled_dist2_row(x, i, x, j, params_), nu_).value;
         }
     }
     return scale * sum;
 }
 
-void MaternKernel::contract_spatial_gradients(Point point, const MatrixView &train_x, Point mean_weights,
-                                              Point std_weights, bool /*same*/, Gradient mean_grad,
-                                              Gradient std_grad, Gradient diag_grad) const {
+void MaternBase::contract_spatial_gradients(Point point, const MatrixView &train_x, Point mean_weights,
+                                            Point std_weights, bool /*same*/, Gradient mean_grad,
+                                            Gradient std_grad, Gradient diag_grad) const {
     accum_spatial_grad(point, train_x, mean_weights, std_weights, params_, nu_, mean_grad, std_grad,
                        diag_grad);
 }
+
+} // namespace detail
 
 // --- RationalQuadraticKernel ---
 
@@ -760,13 +728,16 @@ GPRResult<void> StandardKernel::set_theta(Point log_theta) {
     if (scalars_.is_active(0)) {
         scalar_theta[0] = log_theta[cursor++];
     }
-    const Vector base_theta = log_theta.segment(cursor, base_n);
+    const auto base_theta = log_theta.segment(cursor, base_n);
     cursor += base_n;
     if (scalars_.is_active(1)) {
         scalar_theta[scalars_.active_index(1)] = log_theta[cursor];
     }
-    BOOST_OUTCOME_TRY(scalars_.set_theta(scalar_theta));
-    return base_->set_theta(base_theta);
+    ParameterList next = scalars_;
+    BOOST_OUTCOME_TRY(next.set_theta(scalar_theta));
+    BOOST_OUTCOME_TRY(base_->set_theta(base_theta));
+    scalars_ = std::move(next);
+    return boost::outcome_v2::success();
 }
 
 GPRResult<void> StandardKernel::validate_input(Eigen::Index dimensions) const {
@@ -785,9 +756,8 @@ void StandardKernel::gradient(Point x, Point y, bool same, Gradient out) const {
         out[cursor++] = scalars_.value(0) * base_->value(x, y, same);
     }
     if (base_n > 0) {
-        Vector bg(base_n);
-        base_->gradient(x, y, same, bg);
-        out.segment(cursor, base_n) = scalars_.value(0) * bg;
+        base_->gradient(x, y, same, out.segment(cursor, base_n));
+        out.segment(cursor, base_n) *= scalars_.value(0);
         cursor += base_n;
     }
     if (scalars_.is_active(1) && same) {
@@ -825,14 +795,14 @@ void StandardKernel::add_diagonal(const MatrixView &x, bool same, double scale, 
 void StandardKernel::contract(const MatrixView &x, const Eigen::MatrixXd &contraction, double scale,
                               Gradient out) const {
     const Eigen::Index base_n = base_->parameter_count();
-    Eigen::Index cursor = 0;
-    if (scalars_.is_active(0)) {
-        out[cursor++] += base_->symmetric_inner_product(x, contraction, scale * scalars_.value(0));
+    const double amplitude = scale * scalars_.value(0);
+    const bool active = scalars_.is_active(0);
+    if (active) {
+        out[0] += base_->contract_with_amplitude(x, contraction, amplitude, out.segment(1, base_n));
+    } else if (base_n > 0) {
+        base_->contract(x, contraction, amplitude, out.head(base_n));
     }
-    if (base_n > 0) {
-        base_->contract(x, contraction, scale * scalars_.value(0), out.segment(cursor, base_n));
-        cursor += base_n;
-    }
+    const Eigen::Index cursor = base_n + (active ? 1 : 0);
     if (scalars_.is_active(1)) {
         out[cursor] += 0.5 * scale * scalars_.value(1) * contraction.diagonal().sum();
     }
@@ -860,91 +830,11 @@ void StandardKernel::contract_spatial_gradients(Point point, const MatrixView &t
 
 namespace {
 
-Vector join_theta(const Vector &left, const Vector &right) {
+Vector concatenate(const Vector &left, const Vector &right) {
     Vector out(left.size() + right.size());
     out.head(left.size()) = left;
     out.tail(right.size()) = right;
     return out;
-}
-
-Bounds join_bounds(const Bounds &left, const Bounds &right) {
-    Bounds out{Vector(left.lower.size() + right.lower.size()),
-               Vector(left.upper.size() + right.upper.size())};
-    out.lower.head(left.lower.size()) = left.lower;
-    out.lower.tail(right.lower.size()) = right.lower;
-    out.upper.head(left.upper.size()) = left.upper;
-    out.upper.tail(right.upper.size()) = right.upper;
-    return out;
-}
-
-GPRResult<void> set_pair_theta(Kernel &left, Kernel &right, Point log_theta) {
-    const Eigen::Index left_n = left.parameter_count();
-    const Eigen::Index right_n = right.parameter_count();
-    if (log_theta.size() != left_n + right_n) {
-        return boost::outcome_v2::failure(GPRError::InvalidThetaSize);
-    }
-    if (!log_theta.allFinite()) {
-        return boost::outcome_v2::failure(GPRError::InvalidTheta);
-    }
-    if (left_n > 0) {
-        BOOST_OUTCOME_TRY(left.set_theta(log_theta.head(left_n)));
-    }
-    if (right_n > 0) {
-        BOOST_OUTCOME_TRY(right.set_theta(log_theta.tail(right_n)));
-    }
-    return boost::outcome_v2::success();
-}
-
-GPRResult<void> validate_pair_input(const Kernel &left, const Kernel &right, Eigen::Index dimensions) {
-    BOOST_OUTCOME_TRY(left.validate_input(dimensions));
-    return right.validate_input(dimensions);
-}
-
-void linear_gradient(const Kernel &left, const Kernel &right, double right_sign, Point x, Point y, bool same,
-                     Gradient out) {
-    const Eigen::Index left_n = left.parameter_count();
-    const Eigen::Index right_n = right.parameter_count();
-    if (left_n > 0) {
-        left.gradient(x, y, same, out.head(left_n));
-    }
-    if (right_n > 0) {
-        Vector rg(right_n);
-        right.gradient(x, y, same, rg);
-        out.tail(right_n) = right_sign * rg;
-    }
-}
-
-void linear_input_gradient(const Kernel &left, const Kernel &right, double right_sign, Point x, Point y,
-                           Gradient out) {
-    left.input_gradient(x, y, out);
-    Vector rg(x.size());
-    right.input_gradient(x, y, rg);
-    out += right_sign * rg;
-}
-
-void linear_diagonal_gradient(const Kernel &left, const Kernel &right, double right_sign, Point x,
-                              Gradient out) {
-    left.diagonal_gradient(x, out);
-    Vector rg(x.size());
-    right.diagonal_gradient(x, rg);
-    out += right_sign * rg;
-}
-
-void linear_contract_spatial(const Kernel &left, const Kernel &right, double right_sign, Point point,
-                             const MatrixView &train_x, Point mean_weights, Point std_weights, bool same,
-                             Gradient mean_grad, Gradient std_grad, Gradient diag_grad) {
-    const Eigen::Index dims = point.size();
-    Vector lm = Vector::Zero(dims);
-    Vector ls = Vector::Zero(dims);
-    Vector ld = Vector::Zero(dims);
-    left.contract_spatial_gradients(point, train_x, mean_weights, std_weights, same, lm, ls, ld);
-    Vector rm = Vector::Zero(dims);
-    Vector rs = Vector::Zero(dims);
-    Vector rd = Vector::Zero(dims);
-    right.contract_spatial_gradients(point, train_x, mean_weights, std_weights, same, rm, rs, rd);
-    mean_grad += lm + right_sign * rm;
-    std_grad += ls + right_sign * rs;
-    diag_grad += ld + right_sign * rd;
 }
 
 void write_hadamard_lower(const Eigen::MatrixXd &a, const Eigen::MatrixXd &b, Eigen::MatrixXd &out) {
@@ -1077,6 +967,130 @@ void ScaledKernel::contract_spatial_gradients(Point point, const MatrixView &tra
     diag_grad += scale_ * bd;
 }
 
+namespace detail {
+
+Eigen::Index BinaryKernel::parameter_count() const {
+    return left_->parameter_count() + right_->parameter_count();
+}
+
+Vector BinaryKernel::theta() const {
+    return concatenate(left_->theta(), right_->theta());
+}
+Bounds BinaryKernel::bounds() const {
+    const auto a = left_->bounds();
+    const auto b = right_->bounds();
+    return {concatenate(a.lower, b.lower), concatenate(a.upper, b.upper)};
+}
+GPRResult<void> BinaryKernel::set_theta(Point log_theta) {
+    const Eigen::Index left_n = left_->parameter_count();
+    const Eigen::Index right_n = right_->parameter_count();
+    if (log_theta.size() != left_n + right_n) {
+        return boost::outcome_v2::failure(GPRError::InvalidThetaSize);
+    }
+    if (!log_theta.allFinite()) {
+        return boost::outcome_v2::failure(GPRError::InvalidTheta);
+    }
+    if (left_n == 0) {
+        return right_->set_theta(log_theta);
+    }
+    if (right_n == 0) {
+        return left_->set_theta(log_theta);
+    }
+    auto next = left_->clone();
+    BOOST_OUTCOME_TRY(next->set_theta(log_theta.head(left_n)));
+    BOOST_OUTCOME_TRY(right_->set_theta(log_theta.tail(right_n)));
+    left_ = std::move(next);
+    return boost::outcome_v2::success();
+}
+GPRResult<void> BinaryKernel::validate_input(Eigen::Index dimensions) const {
+    BOOST_OUTCOME_TRY(left_->validate_input(dimensions));
+    return right_->validate_input(dimensions);
+}
+
+double LinearKernel::value(Point x, Point y, bool same) const {
+    return left_->value(x, y, same) + sign_ * right_->value(x, y, same);
+}
+
+void LinearKernel::gradient(Point x, Point y, bool same, Gradient out) const {
+    const Eigen::Index left_n = left_->parameter_count();
+    const Eigen::Index right_n = right_->parameter_count();
+    if (left_n > 0) {
+        left_->gradient(x, y, same, out.head(left_n));
+    }
+    if (right_n > 0) {
+        right_->gradient(x, y, same, out.tail(right_n));
+        out.tail(right_n) *= sign_;
+    }
+}
+
+void LinearKernel::input_gradient(Point x, Point y, Gradient out) const {
+    left_->input_gradient(x, y, out);
+    Vector rg(x.size());
+    right_->input_gradient(x, y, rg);
+    out += sign_ * rg;
+}
+
+void LinearKernel::diagonal_gradient(Point x, Gradient out) const {
+    left_->diagonal_gradient(x, out);
+    Vector rg(x.size());
+    right_->diagonal_gradient(x, rg);
+    out += sign_ * rg;
+}
+
+void LinearKernel::add_symmetric_covariance(const MatrixView &x, bool same_diagonal, double scale,
+                                            Eigen::MatrixXd &lower) const {
+    left_->add_symmetric_covariance(x, same_diagonal, scale, lower);
+    right_->add_symmetric_covariance(x, same_diagonal, sign_ * scale, lower);
+}
+
+void LinearKernel::add_cross_covariance(const MatrixView &x, const MatrixView &y, double scale,
+                                        Matrix &out) const {
+    left_->add_cross_covariance(x, y, scale, out);
+    right_->add_cross_covariance(x, y, sign_ * scale, out);
+}
+
+void LinearKernel::add_diagonal(const MatrixView &x, bool same, double scale, Vector &out) const {
+    left_->add_diagonal(x, same, scale, out);
+    right_->add_diagonal(x, same, sign_ * scale, out);
+}
+
+void LinearKernel::contract(const MatrixView &x, const Eigen::MatrixXd &contraction, double scale,
+                            Gradient out) const {
+    const Eigen::Index left_n = left_->parameter_count();
+    const Eigen::Index right_n = right_->parameter_count();
+    if (left_n > 0) {
+        left_->contract(x, contraction, scale, out.head(left_n));
+    }
+    if (right_n > 0) {
+        right_->contract(x, contraction, sign_ * scale, out.tail(right_n));
+    }
+}
+
+double LinearKernel::symmetric_inner_product(const MatrixView &x, const Eigen::MatrixXd &contraction,
+                                             double scale) const {
+    return left_->symmetric_inner_product(x, contraction, scale) +
+           right_->symmetric_inner_product(x, contraction, sign_ * scale);
+}
+
+void LinearKernel::contract_spatial_gradients(Point point, const MatrixView &train_x, Point mean_weights,
+                                              Point std_weights, bool same, Gradient mean_grad,
+                                              Gradient std_grad, Gradient diag_grad) const {
+    const Eigen::Index dims = point.size();
+    Vector lm = Vector::Zero(dims);
+    Vector ls = Vector::Zero(dims);
+    Vector ld = Vector::Zero(dims);
+    left_->contract_spatial_gradients(point, train_x, mean_weights, std_weights, same, lm, ls, ld);
+    Vector rm = Vector::Zero(dims);
+    Vector rs = Vector::Zero(dims);
+    Vector rd = Vector::Zero(dims);
+    right_->contract_spatial_gradients(point, train_x, mean_weights, std_weights, same, rm, rs, rd);
+    mean_grad += lm + sign_ * rm;
+    std_grad += ls + sign_ * rs;
+    diag_grad += ld + sign_ * rd;
+}
+
+} // namespace detail
+
 // --- SumKernel ---
 
 GPRResult<std::unique_ptr<SumKernel>> SumKernel::create(std::unique_ptr<Kernel> left,
@@ -1089,75 +1103,6 @@ GPRResult<std::unique_ptr<SumKernel>> SumKernel::create(std::unique_ptr<Kernel> 
 
 std::unique_ptr<Kernel> SumKernel::clone() const {
     return std::unique_ptr<Kernel>(new SumKernel(left_->clone(), right_->clone()));
-}
-
-Eigen::Index SumKernel::parameter_count() const {
-    return left_->parameter_count() + right_->parameter_count();
-}
-
-Vector SumKernel::theta() const { return join_theta(left_->theta(), right_->theta()); }
-Bounds SumKernel::bounds() const { return join_bounds(left_->bounds(), right_->bounds()); }
-GPRResult<void> SumKernel::set_theta(Point log_theta) { return set_pair_theta(*left_, *right_, log_theta); }
-GPRResult<void> SumKernel::validate_input(Eigen::Index dimensions) const {
-    return validate_pair_input(*left_, *right_, dimensions);
-}
-
-double SumKernel::value(Point x, Point y, bool same) const {
-    return left_->value(x, y, same) + right_->value(x, y, same);
-}
-
-void SumKernel::gradient(Point x, Point y, bool same, Gradient out) const {
-    linear_gradient(*left_, *right_, 1.0, x, y, same, out);
-}
-
-void SumKernel::input_gradient(Point x, Point y, Gradient out) const {
-    linear_input_gradient(*left_, *right_, 1.0, x, y, out);
-}
-
-void SumKernel::diagonal_gradient(Point x, Gradient out) const {
-    linear_diagonal_gradient(*left_, *right_, 1.0, x, out);
-}
-
-void SumKernel::add_symmetric_covariance(const MatrixView &x, bool same_diagonal, double scale,
-                                         Eigen::MatrixXd &lower) const {
-    left_->add_symmetric_covariance(x, same_diagonal, scale, lower);
-    right_->add_symmetric_covariance(x, same_diagonal, scale, lower);
-}
-
-void SumKernel::add_cross_covariance(const MatrixView &x, const MatrixView &y, double scale,
-                                     Matrix &out) const {
-    left_->add_cross_covariance(x, y, scale, out);
-    right_->add_cross_covariance(x, y, scale, out);
-}
-
-void SumKernel::add_diagonal(const MatrixView &x, bool same, double scale, Vector &out) const {
-    left_->add_diagonal(x, same, scale, out);
-    right_->add_diagonal(x, same, scale, out);
-}
-
-void SumKernel::contract(const MatrixView &x, const Eigen::MatrixXd &contraction, double scale,
-                         Gradient out) const {
-    const Eigen::Index left_n = left_->parameter_count();
-    const Eigen::Index right_n = right_->parameter_count();
-    if (left_n > 0) {
-        left_->contract(x, contraction, scale, out.head(left_n));
-    }
-    if (right_n > 0) {
-        right_->contract(x, contraction, scale, out.tail(right_n));
-    }
-}
-
-double SumKernel::symmetric_inner_product(const MatrixView &x, const Eigen::MatrixXd &contraction,
-                                          double scale) const {
-    return left_->symmetric_inner_product(x, contraction, scale) +
-           right_->symmetric_inner_product(x, contraction, scale);
-}
-
-void SumKernel::contract_spatial_gradients(Point point, const MatrixView &train_x, Point mean_weights,
-                                           Point std_weights, bool same, Gradient mean_grad,
-                                           Gradient std_grad, Gradient diag_grad) const {
-    linear_contract_spatial(*left_, *right_, 1.0, point, train_x, mean_weights, std_weights, same, mean_grad,
-                            std_grad, diag_grad);
 }
 
 // --- DifferenceKernel ---
@@ -1174,77 +1119,6 @@ std::unique_ptr<Kernel> DifferenceKernel::clone() const {
     return std::unique_ptr<Kernel>(new DifferenceKernel(left_->clone(), right_->clone()));
 }
 
-Eigen::Index DifferenceKernel::parameter_count() const {
-    return left_->parameter_count() + right_->parameter_count();
-}
-
-Vector DifferenceKernel::theta() const { return join_theta(left_->theta(), right_->theta()); }
-Bounds DifferenceKernel::bounds() const { return join_bounds(left_->bounds(), right_->bounds()); }
-GPRResult<void> DifferenceKernel::set_theta(Point log_theta) {
-    return set_pair_theta(*left_, *right_, log_theta);
-}
-GPRResult<void> DifferenceKernel::validate_input(Eigen::Index dimensions) const {
-    return validate_pair_input(*left_, *right_, dimensions);
-}
-
-double DifferenceKernel::value(Point x, Point y, bool same) const {
-    return left_->value(x, y, same) - right_->value(x, y, same);
-}
-
-void DifferenceKernel::gradient(Point x, Point y, bool same, Gradient out) const {
-    linear_gradient(*left_, *right_, -1.0, x, y, same, out);
-}
-
-void DifferenceKernel::input_gradient(Point x, Point y, Gradient out) const {
-    linear_input_gradient(*left_, *right_, -1.0, x, y, out);
-}
-
-void DifferenceKernel::diagonal_gradient(Point x, Gradient out) const {
-    linear_diagonal_gradient(*left_, *right_, -1.0, x, out);
-}
-
-void DifferenceKernel::add_symmetric_covariance(const MatrixView &x, bool same_diagonal, double scale,
-                                                Eigen::MatrixXd &lower) const {
-    left_->add_symmetric_covariance(x, same_diagonal, scale, lower);
-    right_->add_symmetric_covariance(x, same_diagonal, -scale, lower);
-}
-
-void DifferenceKernel::add_cross_covariance(const MatrixView &x, const MatrixView &y, double scale,
-                                            Matrix &out) const {
-    left_->add_cross_covariance(x, y, scale, out);
-    right_->add_cross_covariance(x, y, -scale, out);
-}
-
-void DifferenceKernel::add_diagonal(const MatrixView &x, bool same, double scale, Vector &out) const {
-    left_->add_diagonal(x, same, scale, out);
-    right_->add_diagonal(x, same, -scale, out);
-}
-
-void DifferenceKernel::contract(const MatrixView &x, const Eigen::MatrixXd &contraction, double scale,
-                                Gradient out) const {
-    const Eigen::Index left_n = left_->parameter_count();
-    const Eigen::Index right_n = right_->parameter_count();
-    if (left_n > 0) {
-        left_->contract(x, contraction, scale, out.head(left_n));
-    }
-    if (right_n > 0) {
-        right_->contract(x, contraction, -scale, out.tail(right_n));
-    }
-}
-
-double DifferenceKernel::symmetric_inner_product(const MatrixView &x, const Eigen::MatrixXd &contraction,
-                                                 double scale) const {
-    return left_->symmetric_inner_product(x, contraction, scale) +
-           right_->symmetric_inner_product(x, contraction, -scale);
-}
-
-void DifferenceKernel::contract_spatial_gradients(Point point, const MatrixView &train_x, Point mean_weights,
-                                                  Point std_weights, bool same, Gradient mean_grad,
-                                                  Gradient std_grad, Gradient diag_grad) const {
-    linear_contract_spatial(*left_, *right_, -1.0, point, train_x, mean_weights, std_weights, same, mean_grad,
-                            std_grad, diag_grad);
-}
-
 // --- ProductKernel ---
 
 GPRResult<std::unique_ptr<ProductKernel>> ProductKernel::create(std::unique_ptr<Kernel> left,
@@ -1257,19 +1131,6 @@ GPRResult<std::unique_ptr<ProductKernel>> ProductKernel::create(std::unique_ptr<
 
 std::unique_ptr<Kernel> ProductKernel::clone() const {
     return std::unique_ptr<Kernel>(new ProductKernel(left_->clone(), right_->clone()));
-}
-
-Eigen::Index ProductKernel::parameter_count() const {
-    return left_->parameter_count() + right_->parameter_count();
-}
-
-Vector ProductKernel::theta() const { return join_theta(left_->theta(), right_->theta()); }
-Bounds ProductKernel::bounds() const { return join_bounds(left_->bounds(), right_->bounds()); }
-GPRResult<void> ProductKernel::set_theta(Point log_theta) {
-    return set_pair_theta(*left_, *right_, log_theta);
-}
-GPRResult<void> ProductKernel::validate_input(Eigen::Index dimensions) const {
-    return validate_pair_input(*left_, *right_, dimensions);
 }
 
 double ProductKernel::value(Point x, Point y, bool same) const {
@@ -1495,6 +1356,55 @@ GPRResult<std::unique_ptr<StandardKernel>> make_rq_kernel(const RQOptions &optio
     return StandardKernel::create(std::move(base), options.amplitude(), options.noise());
 }
 
+KernelSpec::KernelSpec(RBFOptions options) : kernel_(make_rbf_kernel(options)) {}
+KernelSpec::KernelSpec(MaternOptions options) : kernel_(make_matern_kernel(options)) {}
+KernelSpec::KernelSpec(RQOptions options) : kernel_(make_rq_kernel(options)) {}
+KernelSpec::KernelSpec(const KernelSpec &other) : kernel_(other.build()) {}
+
+KernelSpec::Result KernelSpec::build() const & {
+    if (!kernel_) {
+        return boost::outcome_v2::failure(kernel_.error());
+    }
+    const auto &kernel = kernel_.value();
+    if (!kernel) {
+        return boost::outcome_v2::failure(GPRError::InvalidKernelParameters);
+    }
+    return kernel->clone();
+}
+
+KernelSpec::Result KernelSpec::build() && {
+    if (kernel_ && !kernel_.value()) {
+        return boost::outcome_v2::failure(GPRError::InvalidKernelParameters);
+    }
+    return std::move(kernel_);
+}
+
+namespace {
+template <class Binary>
+GPRResult<std::unique_ptr<Kernel>> combine(KernelSpec left, KernelSpec right) {
+    BOOST_OUTCOME_TRY(auto a, std::move(left).build());
+    BOOST_OUTCOME_TRY(auto b, std::move(right).build());
+    return GPRResult<std::unique_ptr<Kernel>>(Binary::create(std::move(a), std::move(b)));
+}
+} // namespace
+
+KernelSpec operator+(KernelSpec left, KernelSpec right) {
+    return KernelSpec(combine<SumKernel>(std::move(left), std::move(right)));
+}
+KernelSpec operator-(KernelSpec left, KernelSpec right) {
+    return KernelSpec(combine<DifferenceKernel>(std::move(left), std::move(right)));
+}
+KernelSpec operator*(KernelSpec left, KernelSpec right) {
+    return KernelSpec(combine<ProductKernel>(std::move(left), std::move(right)));
+}
+KernelSpec operator*(double scale, KernelSpec kernel) {
+    auto result = std::move(kernel).build();
+    if (!result) {
+        return KernelSpec(std::move(result));
+    }
+    return KernelSpec(KernelSpec::Result(ScaledKernel::create(std::move(result).value(), scale)));
+}
+
 GPRResult<Matrix> covariance(const Kernel &kernel, const Matrix &x) {
     if (!x.allFinite()) {
         return boost::outcome_v2::failure(GPRError::NonFiniteTrainingData);
@@ -1502,13 +1412,7 @@ GPRResult<Matrix> covariance(const Kernel &kernel, const Matrix &x) {
     BOOST_OUTCOME_TRY(kernel.validate_input(x.cols()));
     Eigen::MatrixXd lower = Eigen::MatrixXd::Zero(x.rows(), x.rows());
     kernel.add_symmetric_covariance(x, true, 1.0, lower);
-    Matrix full = lower;
-    for (Eigen::Index i = 0; i < x.rows(); ++i) {
-        for (Eigen::Index j = 0; j < i; ++j) {
-            full(j, i) = lower(i, j);
-        }
-    }
-    return full;
+    return Matrix(lower.selfadjointView<Eigen::Lower>());
 }
 
 GPRResult<Matrix> covariance(const Kernel &kernel, const Matrix &x, const Matrix &y) {

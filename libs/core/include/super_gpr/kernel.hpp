@@ -21,7 +21,7 @@ struct Parameter {
 
 using MatrixView = Eigen::Ref<const Matrix>;
 
-// Runtime-polymorphic positive-definite covariance kernel with zero-temporary matrix batch ops.
+// Runtime-polymorphic positive-definite covariance kernel with batched matrix operations.
 class Kernel {
 public:
     Kernel() = default;
@@ -45,22 +45,30 @@ public:
 
     // Adds scale * K(x, x) into the lower triangle of `lower`.
     virtual void add_symmetric_covariance(const MatrixView &x, bool same_diagonal, double scale,
-                                          Eigen::MatrixXd &lower) const = 0;
+                                          Eigen::MatrixXd &lower) const;
     // Adds scale * K(x, y) into `out`.
     virtual void add_cross_covariance(const MatrixView &x, const MatrixView &y, double scale,
-                                      Matrix &out) const = 0;
+                                      Matrix &out) const;
     // Adds scale * diag(K(x, x)) into `out`.
-    virtual void add_diagonal(const MatrixView &x, bool same, double scale, Vector &out) const = 0;
+    virtual void add_diagonal(const MatrixView &x, bool same, double scale, Vector &out) const;
     // Accumulates 0.5 * scale * tr(contraction * dK/dtheta) into `out` (lower triangle of `contraction`).
     virtual void contract(const MatrixView &x, const Eigen::MatrixXd &contraction, double scale,
-                          Gradient out) const = 0;
+                          Gradient out) const;
+    // Accumulate parameter derivatives and return the log-amplitude derivative.
+    virtual double contract_with_amplitude(const MatrixView &x, const Eigen::MatrixXd &weights,
+                                           double scale, Gradient out) const {
+        if (parameter_count() > 0) {
+            contract(x, weights, scale, out);
+        }
+        return symmetric_inner_product(x, weights, scale);
+    }
     // Computes 0.5 * scale * tr(contraction * K(x, x)) without allocating an n x n buffer.
     virtual double symmetric_inner_product(const MatrixView &x, const Eigen::MatrixXd &contraction,
-                                           double scale) const = 0;
+                                           double scale) const;
     // Contracts input gradients of k(point, train_x[i]) against mean_weights[i] and std_weights[i].
     virtual void contract_spatial_gradients(Point point, const MatrixView &train_x, Point mean_weights,
                                             Point std_weights, bool same, Gradient mean_grad,
-                                            Gradient std_grad, Gradient diag_grad) const = 0;
+                                            Gradient std_grad, Gradient diag_grad) const;
 };
 
 class ParameterList {
@@ -75,6 +83,10 @@ public:
     Eigen::Index active_index(std::size_t index) const { return active_pos_[index]; }
     std::size_t size() const { return values_.size(); }
 
+protected:
+    GPRResult<Vector> decode(Point theta) const;
+    void commit(Point values);
+
 private:
     std::vector<double> values_;
     std::vector<double> log_lowers_;
@@ -83,12 +95,21 @@ private:
     std::vector<Eigen::Index> active_pos_;
 };
 
-class RBFKernel final : public Kernel {
-public:
-    static GPRResult<std::unique_ptr<RBFKernel>> create(Parameter scale = {});
-    static GPRResult<std::unique_ptr<RBFKernel>> create(std::vector<Parameter> scales);
+namespace detail {
 
-    std::unique_ptr<Kernel> clone() const override;
+class LengthScales : public ParameterList {
+public:
+    GPRResult<void> init(std::vector<Parameter> scales);
+    GPRResult<void> set_theta(Point theta);
+    const Vector &inverse_values() const { return inverse_; }
+
+private:
+    Vector inverse_;
+};
+
+// RBF is the infinite-smoothness limit of Matérn.
+class MaternBase : public Kernel {
+public:
     Eigen::Index parameter_count() const override { return params_.parameter_count(); }
     Vector theta() const override { return params_.theta(); }
     Bounds bounds() const override { return params_.bounds(); }
@@ -107,21 +128,38 @@ public:
     void add_diagonal(const MatrixView &x, bool same, double scale, Vector &out) const override;
     void contract(const MatrixView &x, const Eigen::MatrixXd &contraction, double scale,
                   Gradient out) const override;
+    double contract_with_amplitude(const MatrixView &x, const Eigen::MatrixXd &weights,
+                                   double scale, Gradient out) const override;
     double symmetric_inner_product(const MatrixView &x, const Eigen::MatrixXd &contraction,
                                    double scale) const override;
     void contract_spatial_gradients(Point point, const MatrixView &train_x, Point mean_weights,
                                     Point std_weights, bool same, Gradient mean_grad, Gradient std_grad,
                                     Gradient diag_grad) const override;
 
-private:
-    explicit RBFKernel(ParameterList params) : params_(std::move(params)) {}
+protected:
+    MaternBase(detail::LengthScales params, double nu) : params_(std::move(params)), nu_(nu) {}
     double scale_at(Eigen::Index col) const {
         return params_.value(params_.size() == 1 ? 0 : static_cast<std::size_t>(col));
     }
-    ParameterList params_;
+    detail::LengthScales params_;
+    double nu_;
 };
 
-class MaternKernel final : public Kernel {
+} // namespace detail
+
+class RBFKernel final : public detail::MaternBase {
+public:
+    static GPRResult<std::unique_ptr<RBFKernel>> create(Parameter scale = {});
+    static GPRResult<std::unique_ptr<RBFKernel>> create(std::vector<Parameter> scales);
+
+    std::unique_ptr<Kernel> clone() const override;
+
+private:
+    explicit RBFKernel(detail::LengthScales params)
+        : MaternBase(std::move(params), std::numeric_limits<double>::infinity()) {}
+};
+
+class MaternKernel final : public detail::MaternBase {
 public:
     static GPRResult<std::unique_ptr<MaternKernel>> create(Parameter scale = {}, double nu = 2.5);
     static GPRResult<std::unique_ptr<MaternKernel>> create(std::vector<Parameter> scales, double nu = 2.5);
@@ -129,37 +167,9 @@ public:
     double nu() const { return nu_; }
 
     std::unique_ptr<Kernel> clone() const override;
-    Eigen::Index parameter_count() const override { return params_.parameter_count(); }
-    Vector theta() const override { return params_.theta(); }
-    Bounds bounds() const override { return params_.bounds(); }
-    GPRResult<void> set_theta(Point log_theta) override { return params_.set_theta(log_theta); }
-    GPRResult<void> validate_input(Eigen::Index dimensions) const override;
-
-    double value(Point x, Point y, bool same) const override;
-    void gradient(Point x, Point y, bool same, Gradient out) const override;
-    void input_gradient(Point x, Point y, Gradient out) const override;
-    void diagonal_gradient(Point x, Gradient out) const override;
-
-    void add_symmetric_covariance(const MatrixView &x, bool same_diagonal, double scale,
-                                  Eigen::MatrixXd &lower) const override;
-    void add_cross_covariance(const MatrixView &x, const MatrixView &y, double scale,
-                              Matrix &out) const override;
-    void add_diagonal(const MatrixView &x, bool same, double scale, Vector &out) const override;
-    void contract(const MatrixView &x, const Eigen::MatrixXd &contraction, double scale,
-                  Gradient out) const override;
-    double symmetric_inner_product(const MatrixView &x, const Eigen::MatrixXd &contraction,
-                                   double scale) const override;
-    void contract_spatial_gradients(Point point, const MatrixView &train_x, Point mean_weights,
-                                    Point std_weights, bool same, Gradient mean_grad, Gradient std_grad,
-                                    Gradient diag_grad) const override;
 
 private:
-    MaternKernel(ParameterList params, double nu) : params_(std::move(params)), nu_(nu) {}
-    double scale_at(Eigen::Index col) const {
-        return params_.value(params_.size() == 1 ? 0 : static_cast<std::size_t>(col));
-    }
-    ParameterList params_;
-    double nu_ = 2.5;
+    MaternKernel(detail::LengthScales params, double nu) : MaternBase(std::move(params), nu) {}
 };
 
 class RationalQuadraticKernel final : public Kernel {
@@ -243,79 +253,55 @@ private:
 };
 
 // Chained C++14 builder options for self-documenting kernel construction.
-class RBFOptions {
+namespace detail {
+template <class Derived> class KernelOptions {
 public:
-    RBFOptions &length_scale(Parameter value) {
-        length_scales_ = {value};
-        return *this;
-    }
-    RBFOptions &length_scales(std::vector<Parameter> values) {
-        length_scales_ = std::move(values);
-        return *this;
-    }
-    RBFOptions &amplitude(Parameter value) {
+    Derived &amplitude(Parameter value) {
         amplitude_ = value;
-        return *this;
+        return static_cast<Derived &>(*this);
     }
-    RBFOptions &noise(Parameter value) {
+    Derived &noise(Parameter value) {
         noise_ = value;
-        return *this;
+        return static_cast<Derived &>(*this);
     }
-    RBFOptions &no_noise() {
-        noise_ = Parameter::fixed_value(0.0);
-        return *this;
-    }
-
-    const std::vector<Parameter> &length_scales() const { return length_scales_; }
+    Derived &no_noise() { return noise(Parameter::fixed_value(0.0)); }
     const Parameter &amplitude() const { return amplitude_; }
     const Parameter &noise() const { return noise_; }
 
 private:
-    std::vector<Parameter> length_scales_ = {Parameter{}};
     Parameter amplitude_ = {1.0, 1e-3, 1e3};
     Parameter noise_ = {0.01, 1e-6, 1.0};
 };
 
-class MaternOptions {
+template <class Derived> class RadialOptions : public KernelOptions<Derived> {
 public:
-    MaternOptions &length_scale(Parameter value) {
-        length_scales_ = {value};
-        return *this;
+    Derived &length_scale(Parameter value) { return length_scales({value}); }
+    Derived &length_scales(std::vector<Parameter> values) {
+        scales_ = std::move(values);
+        return static_cast<Derived &>(*this);
     }
-    MaternOptions &length_scales(std::vector<Parameter> values) {
-        length_scales_ = std::move(values);
-        return *this;
-    }
+    const std::vector<Parameter> &length_scales() const { return scales_; }
+
+private:
+    std::vector<Parameter> scales_ = {Parameter{}};
+};
+} // namespace detail
+
+class RBFOptions : public detail::RadialOptions<RBFOptions> {};
+
+class MaternOptions : public detail::RadialOptions<MaternOptions> {
+public:
     MaternOptions &nu(double value) {
         nu_ = value;
         return *this;
     }
-    MaternOptions &amplitude(Parameter value) {
-        amplitude_ = value;
-        return *this;
-    }
-    MaternOptions &noise(Parameter value) {
-        noise_ = value;
-        return *this;
-    }
-    MaternOptions &no_noise() {
-        noise_ = Parameter::fixed_value(0.0);
-        return *this;
-    }
-
-    const std::vector<Parameter> &length_scales() const { return length_scales_; }
     double nu() const { return nu_; }
-    const Parameter &amplitude() const { return amplitude_; }
-    const Parameter &noise() const { return noise_; }
 
 private:
-    std::vector<Parameter> length_scales_ = {Parameter{}};
     double nu_ = 2.5;
-    Parameter amplitude_ = {1.0, 1e-3, 1e3};
-    Parameter noise_ = {0.01, 1e-6, 1.0};
 };
 
-class RQOptions {
+class RQOptions : public detail::KernelOptions<RQOptions> {
 public:
     RQOptions &length_scale(Parameter value) {
         length_scale_ = value;
@@ -325,29 +311,12 @@ public:
         alpha_ = value;
         return *this;
     }
-    RQOptions &amplitude(Parameter value) {
-        amplitude_ = value;
-        return *this;
-    }
-    RQOptions &noise(Parameter value) {
-        noise_ = value;
-        return *this;
-    }
-    RQOptions &no_noise() {
-        noise_ = Parameter::fixed_value(0.0);
-        return *this;
-    }
-
     const Parameter &length_scale() const { return length_scale_; }
     const Parameter &alpha() const { return alpha_; }
-    const Parameter &amplitude() const { return amplitude_; }
-    const Parameter &noise() const { return noise_; }
 
 private:
     Parameter length_scale_ = Parameter{};
     Parameter alpha_ = {1.0, 0.05, 50.0};
-    Parameter amplitude_ = {1.0, 1e-3, 1e3};
-    Parameter noise_ = {0.01, 1e-6, 1.0};
 };
 
 GPRResult<std::unique_ptr<StandardKernel>> make_rbf_kernel(const RBFOptions &options);
@@ -414,110 +383,90 @@ private:
     double scale_ = 1.0;
 };
 
-// Composite kernel computing left(x, y) + right(x, y) with zero n x n temporaries.
-// Parameter layout in theta(): [...left_theta, ...right_theta].
-class SumKernel final : public Kernel {
+namespace detail {
+
+// All binary kernels store parameters in left-to-right order.
+class BinaryKernel : public Kernel {
+public:
+    const Kernel &left() const { return *left_; }
+    const Kernel &right() const { return *right_; }
+
+    Eigen::Index parameter_count() const override;
+    Vector theta() const override;
+    Bounds bounds() const override;
+    GPRResult<void> set_theta(Point log_theta) override;
+    GPRResult<void> validate_input(Eigen::Index dimensions) const override;
+
+protected:
+    BinaryKernel(std::unique_ptr<Kernel> left, std::unique_ptr<Kernel> right)
+        : left_(std::move(left)), right_(std::move(right)) {}
+
+    std::unique_ptr<Kernel> left_;
+    std::unique_ptr<Kernel> right_;
+};
+
+// Both operations accumulate directly into the caller's matrix.
+class LinearKernel : public BinaryKernel {
+public:
+    double value(Point x, Point y, bool same) const override;
+    void gradient(Point x, Point y, bool same, Gradient out) const override;
+    void input_gradient(Point x, Point y, Gradient out) const override;
+    void diagonal_gradient(Point x, Gradient out) const override;
+
+    void add_symmetric_covariance(const MatrixView &x, bool same_diagonal, double scale,
+                                  Eigen::MatrixXd &lower) const override;
+    void add_cross_covariance(const MatrixView &x, const MatrixView &y, double scale,
+                              Matrix &out) const override;
+    void add_diagonal(const MatrixView &x, bool same, double scale, Vector &out) const override;
+    void contract(const MatrixView &x, const Eigen::MatrixXd &contraction, double scale,
+                  Gradient out) const override;
+    double symmetric_inner_product(const MatrixView &x, const Eigen::MatrixXd &contraction,
+                                   double scale) const override;
+    void contract_spatial_gradients(Point point, const MatrixView &train_x, Point mean_weights,
+                                    Point std_weights, bool same, Gradient mean_grad, Gradient std_grad,
+                                    Gradient diag_grad) const override;
+
+protected:
+    LinearKernel(std::unique_ptr<Kernel> left, std::unique_ptr<Kernel> right, double sign)
+        : BinaryKernel(std::move(left), std::move(right)), sign_(sign) {}
+
+private:
+    double sign_;
+};
+
+} // namespace detail
+
+class SumKernel final : public detail::LinearKernel {
 public:
     static GPRResult<std::unique_ptr<SumKernel>> create(std::unique_ptr<Kernel> left,
                                                         std::unique_ptr<Kernel> right);
 
-    const Kernel &left() const { return *left_; }
-    const Kernel &right() const { return *right_; }
-
     std::unique_ptr<Kernel> clone() const override;
-    Eigen::Index parameter_count() const override;
-    Vector theta() const override;
-    Bounds bounds() const override;
-    GPRResult<void> set_theta(Point log_theta) override;
-    GPRResult<void> validate_input(Eigen::Index dimensions) const override;
-
-    double value(Point x, Point y, bool same) const override;
-    void gradient(Point x, Point y, bool same, Gradient out) const override;
-    void input_gradient(Point x, Point y, Gradient out) const override;
-    void diagonal_gradient(Point x, Gradient out) const override;
-
-    void add_symmetric_covariance(const MatrixView &x, bool same_diagonal, double scale,
-                                  Eigen::MatrixXd &lower) const override;
-    void add_cross_covariance(const MatrixView &x, const MatrixView &y, double scale,
-                              Matrix &out) const override;
-    void add_diagonal(const MatrixView &x, bool same, double scale, Vector &out) const override;
-    void contract(const MatrixView &x, const Eigen::MatrixXd &contraction, double scale,
-                  Gradient out) const override;
-    double symmetric_inner_product(const MatrixView &x, const Eigen::MatrixXd &contraction,
-                                   double scale) const override;
-    void contract_spatial_gradients(Point point, const MatrixView &train_x, Point mean_weights,
-                                    Point std_weights, bool same, Gradient mean_grad, Gradient std_grad,
-                                    Gradient diag_grad) const override;
 
 private:
     SumKernel(std::unique_ptr<Kernel> left, std::unique_ptr<Kernel> right)
-        : left_(std::move(left)), right_(std::move(right)) {}
-
-    std::unique_ptr<Kernel> left_;
-    std::unique_ptr<Kernel> right_;
+        : LinearKernel(std::move(left), std::move(right), 1.0) {}
 };
 
-// Composite kernel computing left(x, y) - right(x, y) with zero n x n temporaries.
-// Parameter layout in theta(): [...left_theta, ...right_theta].
-// Note: subtraction does NOT guarantee positive semidefiniteness (PSD). If the resulting
-// covariance matrix is indefinite, GPR fit()/predict() fails via GPRResult.
-class DifferenceKernel final : public Kernel {
+// Subtraction does not guarantee a positive semidefinite covariance.
+class DifferenceKernel final : public detail::LinearKernel {
 public:
     static GPRResult<std::unique_ptr<DifferenceKernel>> create(std::unique_ptr<Kernel> left,
                                                                std::unique_ptr<Kernel> right);
 
-    const Kernel &left() const { return *left_; }
-    const Kernel &right() const { return *right_; }
-
     std::unique_ptr<Kernel> clone() const override;
-    Eigen::Index parameter_count() const override;
-    Vector theta() const override;
-    Bounds bounds() const override;
-    GPRResult<void> set_theta(Point log_theta) override;
-    GPRResult<void> validate_input(Eigen::Index dimensions) const override;
-
-    double value(Point x, Point y, bool same) const override;
-    void gradient(Point x, Point y, bool same, Gradient out) const override;
-    void input_gradient(Point x, Point y, Gradient out) const override;
-    void diagonal_gradient(Point x, Gradient out) const override;
-
-    void add_symmetric_covariance(const MatrixView &x, bool same_diagonal, double scale,
-                                  Eigen::MatrixXd &lower) const override;
-    void add_cross_covariance(const MatrixView &x, const MatrixView &y, double scale,
-                              Matrix &out) const override;
-    void add_diagonal(const MatrixView &x, bool same, double scale, Vector &out) const override;
-    void contract(const MatrixView &x, const Eigen::MatrixXd &contraction, double scale,
-                  Gradient out) const override;
-    double symmetric_inner_product(const MatrixView &x, const Eigen::MatrixXd &contraction,
-                                   double scale) const override;
-    void contract_spatial_gradients(Point point, const MatrixView &train_x, Point mean_weights,
-                                    Point std_weights, bool same, Gradient mean_grad, Gradient std_grad,
-                                    Gradient diag_grad) const override;
 
 private:
     DifferenceKernel(std::unique_ptr<Kernel> left, std::unique_ptr<Kernel> right)
-        : left_(std::move(left)), right_(std::move(right)) {}
-
-    std::unique_ptr<Kernel> left_;
-    std::unique_ptr<Kernel> right_;
+        : LinearKernel(std::move(left), std::move(right), -1.0) {}
 };
 
-// Composite kernel computing left(x, y) * right(x, y) (Hadamard product, preserves PSD).
-// Parameter layout in theta(): [...left_theta, ...right_theta].
-class ProductKernel final : public Kernel {
+class ProductKernel final : public detail::BinaryKernel {
 public:
     static GPRResult<std::unique_ptr<ProductKernel>> create(std::unique_ptr<Kernel> left,
                                                             std::unique_ptr<Kernel> right);
 
-    const Kernel &left() const { return *left_; }
-    const Kernel &right() const { return *right_; }
-
     std::unique_ptr<Kernel> clone() const override;
-    Eigen::Index parameter_count() const override;
-    Vector theta() const override;
-    Bounds bounds() const override;
-    GPRResult<void> set_theta(Point log_theta) override;
-    GPRResult<void> validate_input(Eigen::Index dimensions) const override;
 
     double value(Point x, Point y, bool same) const override;
     void gradient(Point x, Point y, bool same, Gradient out) const override;
@@ -539,11 +488,40 @@ public:
 
 private:
     ProductKernel(std::unique_ptr<Kernel> left, std::unique_ptr<Kernel> right)
-        : left_(std::move(left)), right_(std::move(right)) {}
-
-    std::unique_ptr<Kernel> left_;
-    std::unique_ptr<Kernel> right_;
+        : BinaryKernel(std::move(left), std::move(right)) {}
 };
+
+// Copying a specification clones its tree. Operators consume temporaries.
+// Factory failures propagate through composition to build() or fit_gpr().
+class KernelSpec {
+public:
+    KernelSpec(RBFOptions options);
+    KernelSpec(MaternOptions options);
+    KernelSpec(RQOptions options);
+    KernelSpec(const KernelSpec &other);
+    KernelSpec(KernelSpec &&) noexcept = default;
+    KernelSpec &operator=(KernelSpec other) noexcept {
+        kernel_ = std::move(other.kernel_);
+        return *this;
+    }
+    GPRResult<std::unique_ptr<Kernel>> build() const &;
+    GPRResult<std::unique_ptr<Kernel>> build() &&;
+
+private:
+    using Result = GPRResult<std::unique_ptr<Kernel>>;
+    explicit KernelSpec(Result result) : kernel_(std::move(result)) {}
+    Result kernel_;
+    friend KernelSpec operator+(KernelSpec, KernelSpec);
+    friend KernelSpec operator-(KernelSpec, KernelSpec);
+    friend KernelSpec operator*(KernelSpec, KernelSpec);
+    friend KernelSpec operator*(double, KernelSpec);
+};
+
+KernelSpec operator+(KernelSpec left, KernelSpec right);
+KernelSpec operator-(KernelSpec left, KernelSpec right);
+KernelSpec operator*(KernelSpec left, KernelSpec right);
+KernelSpec operator*(double scale, KernelSpec kernel);
+inline KernelSpec operator*(KernelSpec kernel, double scale) { return scale * std::move(kernel); }
 
 // Convenience arithmetic operators (clone operands and return GPRResult).
 // Addition and multiplication preserve PSD; subtraction does NOT guarantee PSD.

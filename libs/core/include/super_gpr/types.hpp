@@ -34,6 +34,8 @@ enum class GPRError {
     NegativePredictiveVariance,
 };
 
+const char *error_message(GPRError error) noexcept;
+
 template <class T> using GPRResult = boost::outcome_v2::std_checked<T, GPRError>;
 
 using Vector = Eigen::VectorXd;
